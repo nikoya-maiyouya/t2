@@ -2274,7 +2274,7 @@ const WB_DATA = {
   "E": "| 言语行为 | 例 | 是否落库 | 落库条件 | 落成什么 |\n|---|---|---|---|---|\n| 陈述 | 「她走了」 | 可 | 场景已采纳，带 source | 场景事实（可失效） |\n| 询问 | 「她走了吗」 | 否 | — | 无。这不是信息，是索取 |\n| 试探 | 「你是不是知道」 | 否 | — | 无。可记为对方的反应，但不记为她走了 |\n| 转述 | 「她说她走了」 | 可 | 必须注明 holder | 他人认知，不是世界事实 |\n| 假设 | 「如果她走了」 | 否 | — | 假设区内推算，不落库 |\n| 否认 / 修正 | 「不，她没走」 | 可 | 带失效轮次 | 失效旧条 + 新条，两条都留 |\n\n判定口径：**先看这句话在要什么，再看它在说什么。** 要东西的（询问、试探）不产生事实；说东西的（陈述、转述、否认）才可能产生事实。\n\n（版本 v2 · 2026-11-28）",
   "F": "- **F-1 判得清** → 按 D 走完，正常落位。\n- **F-2 判不准** → 标 `uncertain`，作为「待确立」呈现给用户，写明卡在哪一步（D-2 还是 D-3）。不落库。\n- **F-3 完全无依据** → 拒答。明说「现有信息里没有这条」，不猜、不补、不用「大概」「可能」糊过去。\n\nF-2 和 F-3 是两回事：F-2 是「有东西但不确定」，F-3 是「什么都没有」。混用会让拒答变成偷懒，让待确立变成垃圾场。\n\n（版本 v2 · 2026-11-28）",
   "G": "裁定必须结构化，便于落库与审计：\n\n```\n裁定: 陈述\nfield_key: accumulated.family.mother_left_home\n落位: 待确立\n依据: D-3 缺场景采纳\nsource: {who: 用户, round: 12, quote: \"她昨天走的\"}\n卡点: D-3\n```\n\n字段顺序不许变。`落位` 只填 写入 / 待确立 / 丢弃 三值之一。\n\n（版本 v2 · 2026-11-28）",
-  "H": "- **门在工具清单里，不在本文件里。** 工具名 `rules_fact_unsure` 与 §0 的「何时调用」是唯一恒定可见的部分；B 到 I 任何一段都不得常驻，包括\"适用范围\"——它已经在 §0 里，重复一次就是双重记账。\n- 一次调用只取一段（E / C3 / D3 / D5 / F 之一），不要整份拉。\n- 返回的条款对模型有效，对用户不可见；回复里只出现裁定结论，不出现条款编号以外的内部指令。\n- 同类情形已按本声明处理过的，不必重复调用，沿用上次口径；口径变了会有新的版本号。\n- 工具集分档：本工具**不进精简集**（`TOOL_LEAN` 那 7 个不动），只进全量集。拿不准是少数情况，不值得常驻一张表。\n\n（版本 v2 · 2026-11-28）"
+  "H": "- **门在工具清单里，不在本文件里。** 工具名 `rules_fact_unsure` 与 §0 的「何时调用」是唯一恒定可见的部分；B 到 I 任何一段都不得常驻，包括\"适用范围\"——它已经在 §0 里，重复一次就是双重记账。\n- 一次调用只取一段（E / C3 / D3 / D5 / F 之一），不要整份拉。\n- 返回的条款对模型有效，对用户不可见；回复里只出现裁定结论，不出现条款编号以外的内部指令。\n- 同类情形已按本声明处理过的，不必重复调用，沿用上次口径；口径变了会有新的版本号。\n- 工具集归属：本工具在全量工具集内。拿不准是少数情况，不值得常驻一张表。\n\n（版本 v2 · 2026-11-28）"
  },
  "fields": {
   "_comment": "M1（准入层）· 言语行为分类器字段解析表。基准：worldbook-v2/M1-模型声明-事实裁定.md E 表。JS 与 Python 实现都读本文件；正则为 JS RegExp 可直接 new RegExp(pattern) 编译：只用字符类/量词/非捕获组/|/点号，不用后顾前瞻、Unicode 属性转义、命名捕获。",
@@ -8010,7 +8010,7 @@ function tasks(){
 /* v22: 到点任务的待发队列。到点不在后台自动生成（不烧额度），落一条待发，下次发送时带出，发完即删。
    上限 5 条；按任务 id 去重。 */
 function taskOutbox(){ try{ return JSON.parse(localStorage.getItem("t2.taskoutbox") || "[]"); }catch(e){ return []; } }
-function saveTaskOutbox(arr){ try{ localStorage.setItem("t2.taskoutbox", JSON.stringify(arr.slice(-5))); }catch(e){} }
+function saveTaskOutbox(arr){ try{ localStorage.setItem("t2.taskoutbox", JSON.stringify(arr.slice(-5))); }catch(e){ console.warn("saveTaskOutbox 写入失败", e); const t=Date.now(); if(t-saveFailShown>30000){ saveFailShown=t; showBanner("定时提醒队列没存住，别关页面，先把重要内容复制出去。"); } } }
 function saveTasks(arr){ try{ localStorage.setItem("t2.tasks", JSON.stringify(arr.slice(0,100))); }catch(e){ console.warn("saveTasks 写入失败", e); const t=Date.now(); if(t-saveFailShown>30000){ saveFailShown=t; showBanner("定时提醒任务没存住，别关页面，先把重要内容复制出去。"); } } }
 
 /* 沙箱：代码丢进独立 Worker 里跑。Worker 没有 document、没有 localStorage、
@@ -9695,7 +9695,12 @@ function pinLines(text, max){
 /* 数一下这段文字里有多少条「要求」——不是字数，是条数。
    约束条数本身就是遵循率的天花板：条数堆到二十条，最强的模型也只剩六成。 */
 function ruleCount(text){
-  return String(text || "").split("\n").filter(l => {
+  /* F3: content 可能被显式缓存改形成块数组 [{type:"text",text:…}]；入口先把数组压平成文本，
+     否则 String(数组) 得到 "[object Object]"，条款计数静默落 0。 */
+  const flat = Array.isArray(text)
+    ? text.map(b => (b && typeof b.text === "string" ? b.text : "")).join("\n")
+    : String(text || "");
+  return flat.split("\n").filter(l => {
     const t = l.trim();
     if(!t) return false;
     return /^(?:[一二三四五六七八九十]+[、.]|\d+[.)、]|[①-⑩]|[-*·•])/.test(t)
