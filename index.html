@@ -2930,25 +2930,39 @@ async function summarizeForFork(src){
     + "不要客套、不要复述原文，历史里没提到的不要编。";
   const USR = "历史：\n" + (hist || "（空会话）");
   const base = String(S.cfg.base || "").replace(/\/+$/, "");
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 10000);
-  try{
-    const r = await fetch(base + "/chat/completions", {
-      method:"POST",
-      headers:{ "Content-Type":"application/json", "Authorization":"Bearer " + key },
-      body: JSON.stringify({ model, temperature:0, max_tokens:600,
-        messages:[{ role:"system", content:SYS }, { role:"user", content:USR }] }),
-      signal: ctrl.signal
-    });
-    if(!r.ok) throw new Error("FORK_HTTP_" + r.status);
-    const j = await r.json();
-    let txt = String((j.choices && j.choices[0].message && j.choices[0].message.content) || "").trim();
-    const rawChars = txt.length;
-    const clamped = rawChars > FORK_SUM_MAX;
-    if(clamped) txt = txt.slice(0, FORK_SUM_MAX);
-    return { ok:true, text:txt, chars:txt.length, rawChars, clamped,
-             short: txt.length < FORK_SUM_MIN, model, at:now() };
-  }finally{ clearTimeout(timer); }
+  const post = async (messages) => {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 10000);
+    try{
+      const r = await fetch(base + "/chat/completions", {
+        method:"POST",
+        headers:{ "Content-Type":"application/json", "Authorization":"Bearer " + key },
+        body: JSON.stringify({ model, temperature:0, max_tokens:600, messages }),
+        signal: ctrl.signal
+      });
+      if(!r.ok) throw new Error("FORK_HTTP_" + r.status);
+      const j = await r.json();
+      return String((j.choices && j.choices[0].message && j.choices[0].message.content) || "").trim();
+    }finally{ clearTimeout(timer); }
+  };
+  let txt = await post([{ role:"system", content:SYS }, { role:"user", content:USR }]);
+  let rawChars = txt.length;
+  let retried = false;
+  /* 下限硬化：不足下限带更严指令重试一次；仍不足则保留短稿，标 short 并记实际字数，
+     注入层在摘要头显式注明「摘要不足下限」，不静默当达标。 */
+  if(txt.length < FORK_SUM_MIN){
+    retried = true;
+    const USR2 = USR + "\n\n上一版摘要只有 " + txt.length + " 字，不足 " + FORK_SUM_MIN
+      + " 字下限。请在原稿基础上补写展开：关键结论、当前进度、未决项三段都写到，"
+      + "全段不少于 " + FORK_SUM_MIN + " 字，不要新增历史里没有的信息。\n原稿：\n" + txt;
+    txt = await post([{ role:"system", content:SYS }, { role:"user", content:USR2 }]);
+    rawChars = txt.length;
+  }
+  const clamped = rawChars > FORK_SUM_MAX;
+  if(clamped) txt = txt.slice(0, FORK_SUM_MAX);
+  const short = txt.length < FORK_SUM_MIN;
+  return { ok:true, text:txt, chars:txt.length, rawChars, clamped, short,
+           retried, model, at:now() };
 }
 /* 建分叉会话：先落会话记录（空自己的节点链），摘要异步回来再挂 forkSummary。
    压缩失败不阻塞建会话：降级为不注入，失败进 console + 会话台账。 */
@@ -9881,7 +9895,11 @@ async function assembleMsgs(s, chain, CAP, FMT, dry){
   const typed = String(s.system || "").trim();
   /* fork 承接：父会话压出的摘要作为新会话首条 system；全量历史不复制进来。 */
   if(s.forkSummary && s.forkSummary.ok && s.forkSummary.text){
-    plainHead.unshift("【承接上一段对话的摘要】\n" + s.forkSummary.text);
+    const fs = s.forkSummary;
+    const head = fs.short
+      ? "【承接上一段对话的摘要】\n（注：摘要不足下限 " + FORK_SUM_MIN + " 字，实际 " + fs.chars + " 字，承接信息可能不全）\n"
+      : "【承接上一段对话的摘要】\n";
+    plainHead.unshift(head + fs.text);
   }
   if(typed) plainHead.push(typed);
   sysPartsOf(s).forEach(p => {
