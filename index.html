@@ -2491,7 +2491,7 @@ const LS_KEY = "t2.v2";
 const LS_OLD = "t2.v1";
 
 let S = {
-  cfg: { base:"https://dashscope.aliyuncs.com/compatible-mode/v1", key:"", model:"qwen4-max", mcp:[], search:true, look:null, wb:false, locModel:false },
+  cfg: { base:"https://dashscope.aliyuncs.com/compatible-mode/v1", key:"", model:"qwen4-max", mcp:[], search:true, look:null, wb:false, locModel:false, jsBridge:false, forkModel:"" },
   sessions: [],
   currentId: null
 };
@@ -2777,7 +2777,7 @@ function newSession(system){
   /* wbMode 显式 off：内置那本知识域是某一个智能体世界的，不是通用设定。
      靠全局开关继承的结果就是——换个智能体，它照样拿到别人家的母亲、学校和制度，
      于是"串"。知识域要不要跑，是每个智能体自己的事，新会话默认不挂。 */
-  return { id:"s"+uid().slice(1), title:"", system:system||"", carry:null, nodes:{}, roots:[], active:{}, draft:"", scroll:0, at:now(), wbMode:"off" };
+  return { id:"s"+uid().slice(1), title:"", system:system||"", carry:null, nodes:{}, roots:[], active:{}, draft:"", scroll:0, at:now(), wbMode:"off", forkFrom:null, forkSummary:null };
 }
 
 /* ── 会话管理（2026-12-02）──
@@ -2887,6 +2887,87 @@ function chainTo(s, id){
     curId = n.parent;
   }
   return out.reverse();
+}
+/* ── 分叉承接（fork）· 数据层 ──
+   新会话不复制父会话节点：父子节点都留在各自会话记录里，共用现有 sess
+   这一个 IDB store / 同一套存档，不另起平行存储。forkFrom 只是一条只读父指针：
+   { sid:父会话id, nid:分叉点节点id, at }。新会话自己的链往后写自己的节点。 */
+function forkParent(s){
+  if(!s || !s.forkFrom) return null;
+  return (S.sessions || []).find(x => x.id === s.forkFrom.sid) || null;
+}
+/* 只读回溯：先在本会话节点里找，找不到沿 forkFrom 链上翻到父会话；不拷贝节点。 */
+function forkResolveNode(s, nid){
+  let cur = s, seen = new Set();
+  while(cur && !seen.has(cur.id)){
+    seen.add(cur.id);
+    if(cur.nodes && Object.prototype.hasOwnProperty.call(cur.nodes, nid)) return cur.nodes[nid];
+    const f = cur.forkFrom;
+    if(!f || !f.sid) return null;
+    cur = (S.sessions || []).find(x => x.id === f.sid);
+  }
+  return null;
+}
+/* 父会话当前活动路径（只读给新会话回溯用）；本会话已有自己的节点时不回退父链。 */
+function forkChain(s){
+  if(!s) return [];
+  if(s.nodes && Object.keys(s.nodes).length) return pathOf(s);
+  const p = forkParent(s);
+  return p ? pathOf(p) : [];
+}
+const FORK_SUM_MIN = 200, FORK_SUM_MAX = 400;
+/* 分叉时把原会话压成 200–400 字摘要（关键结论 + 当前进度 + 未决项）。
+   模型名可配置（cfg.forkModel），默认跟复核通道同一档便宜 qwen；不动默认主模型串。
+   失败/无 key 不抛给建会话流程：返回 ok:false 台账记录，注入层跳过即可。 */
+async function summarizeForFork(src){
+  const model = String(S.cfg.forkModel || S.cfg.rrModel || "qwen3.5-flash");
+  const key = String(S.cfg.key || "").trim();
+  if(!key) throw new Error("FORK_NO_KEY");
+  const hist = expandChain(pathOf(src)).map(m =>
+    m.role + ": " + (typeof m.content === "string" ? m.content : "")).join("\n").slice(-12000);
+  const SYS = "你在为一段对话的承接新对话写开场摘要。只依据给出的历史，压成 "
+    + FORK_SUM_MIN + "–" + FORK_SUM_MAX + " 字，分三段：关键结论、当前进度、未决项。"
+    + "不要客套、不要复述原文，历史里没提到的不要编。";
+  const USR = "历史：\n" + (hist || "（空会话）");
+  const base = String(S.cfg.base || "").replace(/\/+$/, "");
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 10000);
+  try{
+    const r = await fetch(base + "/chat/completions", {
+      method:"POST",
+      headers:{ "Content-Type":"application/json", "Authorization":"Bearer " + key },
+      body: JSON.stringify({ model, temperature:0, max_tokens:600,
+        messages:[{ role:"system", content:SYS }, { role:"user", content:USR }] }),
+      signal: ctrl.signal
+    });
+    if(!r.ok) throw new Error("FORK_HTTP_" + r.status);
+    const j = await r.json();
+    let txt = String((j.choices && j.choices[0].message && j.choices[0].message.content) || "").trim();
+    const rawChars = txt.length;
+    const clamped = rawChars > FORK_SUM_MAX;
+    if(clamped) txt = txt.slice(0, FORK_SUM_MAX);
+    return { ok:true, text:txt, chars:txt.length, rawChars, clamped,
+             short: txt.length < FORK_SUM_MIN, model, at:now() };
+  }finally{ clearTimeout(timer); }
+}
+/* 建分叉会话：先落会话记录（空自己的节点链），摘要异步回来再挂 forkSummary。
+   压缩失败不阻塞建会话：降级为不注入，失败进 console + 会话台账。 */
+function forkSession(srcId){
+  const src = (S.sessions || []).find(x => x.id === srcId && !x.del);
+  if(!src) return null;
+  const s = newSession("");
+  const parentPath = pathOf(src);
+  const lastNid = parentPath.length ? parentPath[parentPath.length - 1].id : null;
+  s.forkFrom = { sid:src.id, nid:lastNid, at:now() };
+  S.sessions.unshift(s); S.currentId = s.id; save(true);
+  summarizeForFork(src).then(summary => {
+    s.forkSummary = summary; save(true);
+  }).catch(e => {
+    s.forkSummary = { ok:false, error:String((e && e.message) || e), at:now() };
+    console.warn("[t2] fork 摘要压缩失败，未注入新会话：", e);
+    save(true);
+  });
+  return s;
 }
 function countNodes(s){ return Object.keys(s.nodes).length; }
 
@@ -6673,9 +6754,11 @@ function rdFillCfg(body){
       '<label class="swrow"><input type="checkbox" id="rdCfgMemRR" ' + ((S.cfg.memRR !== false) ? "checked" : "") + '><span>再复核一遍 <i>拿当前这句 + 我上一轮的回复判断指代，多一次小请求；失败自动退回前两步</i></span></label>' +
       '<p class="sheet-sub">知识域按对话单独开：去某个对话右侧抽屉的「事实台账」里设，或让它在对话里自己开。这里没有总开关——一段开了，不会连带别的对话。</p>' +
       '<label class="swrow"><input type="checkbox" id="rdCfgLocModel" ' + (S.cfg.locModel ? "checked" : "") + '><span>允许用本机模型 <i>开启后不再每轮询问，装与启动由它自己完成；首次会申请通知权限</i></span></label>' +
+      '<label class="swrow"><input type="checkbox" id="rdCfgJsBridge" ' + (S.cfg.jsBridge ? "checked" : "") + '><span>沙箱结果可落盘 <i>默认关。开后 run_js 的 return 值能直接存成本地文件/记事本，不经过模型复述；仍过同一道写入闸门</i></span></label>' +
       '<label class="field"><span>向量模型</span><input id="rdCfgEmbModel" value="' + esc(S.cfg.embModel || "text-embedding-v4") + '" placeholder="text-embedding-v4"></label>' +
       '<label class="field"><span>向量维度</span><input id="rdCfgEmbDim" value="' + esc(String(S.cfg.embDim || 512)) + '" placeholder="512" inputmode="numeric"><i>v4 支持 64–2048。512 维官方 CMTEB 检索 73.33 分，1024 维 73.98 分，差 0.65 分</i></label>' +
       '<label class="field"><span>复核模型</span><input id="rdCfgRRModel" value="' + esc(S.cfg.rrModel || "qwen3.5-flash") + '" placeholder="qwen3.5-flash"></label>' +
+      '<label class="field"><span>承接摘要模型</span><input id="rdCfgForkModel" value="' + esc(S.cfg.forkModel || "") + '" placeholder="随复核模型（qwen3.5-flash）"></label>' +
       '<p class="sheet-sub" id="rdMemVecState"></p>' +
       '<div class="mcp-row"><button id="rdMemOpen">看看记住了什么</button><span id="rdMemCount" class="mcp-state">' + memAll().length + ' 条 · 桥 ' + (S.bridge || []).length + ' 条</span></div>');
   $("rdMemOpen").onclick = () => sheetMem();
@@ -6695,9 +6778,11 @@ function rdFillCfg(body){
     S.cfg.memSem = !!$("rdCfgMemSem").checked;
     S.cfg.memRR = !!$("rdCfgMemRR").checked;
     S.cfg.locModel = !!$("rdCfgLocModel").checked;
+    S.cfg.jsBridge = !!$("rdCfgJsBridge").checked;
     S.cfg.embModel = $("rdCfgEmbModel").value.trim() || "text-embedding-v4";
     S.cfg.embDim = Math.max(64, Math.min(2048, parseInt($("rdCfgEmbDim").value, 10) || 512));
     S.cfg.rrModel = $("rdCfgRRModel").value.trim() || "qwen3.5-flash";
+    S.cfg.forkModel = $("rdCfgForkModel").value.trim();
     S._rrModelFix = ""; S._embDead = 0; S._rrCache = {}; S._embNative = 0;   // 换过模型/地址就重试一次
     save(true); syncSend(); setHint();
     showBanner("设置已保存");
@@ -7912,9 +7997,11 @@ const TOOLS = [
       parameters:{ type:"object", properties:{}, required:[] } } }
   ,{ type:"function", function:{
       name:"run_js",
-      description:"在一个隔离沙箱里跑一段 JavaScript，用来做批量计算、处理文本/JSON/CSV、写小脚本。沙箱里没有网络、碰不到页面和本地存储。用 console.log 打印过程，或用 return 交回结果。",
+      description:"在一个隔离沙箱里跑一段 JavaScript，用来做批量计算、处理文本/JSON/CSV、写小脚本。沙箱里没有网络、碰不到页面和本地存储。用 console.log 打印过程，或用 return 交回结果。设置里开了「沙箱结果可落盘」后，可用 bridge 指定把 return 值存成本地文件(file)或记事本(note)；不开则只回到对话里。",
       parameters:{ type:"object", properties:{
-        code:{ type:"string", description:"要执行的 JavaScript 源码；写 return 表示把值交回" } }, required:["code"] } } }
+        code:{ type:"string", description:"要执行的 JavaScript 源码；写 return 表示把值交回" },
+        bridge:{ type:"string", enum:["file","note"], description:"仅落盘桥开启时有效：file=存成导出文件，note=存进记事本；不传默认 file" },
+        name:{ type:"string", description:"落盘用的文件名或记事本标题，不传用默认名" } }, required:["code"] } } }
   ,{ type:"function", function:{
       name:"turn_tag",
       description:"给这一轮留个索引：以后想把这轮原文调回来时靠它。有值得留的说法（人名、约定、争论的点）才调，不是每轮都要。",
@@ -8016,7 +8103,7 @@ function saveTasks(arr){ try{ localStorage.setItem("t2.tasks", JSON.stringify(ar
 /* 沙箱：代码丢进独立 Worker 里跑。Worker 没有 document、没有 localStorage、
    没有页面变量，把 fetch/XHR/WebSocket 一并抹掉，它就只剩纯计算。
    跑飞了用 3 秒超时掐断——同步死循环没法从外面打断，所以只能杀整个 Worker。 */
-function execInSandbox(code, timeoutMs){
+function execInSandbox(code, timeoutMs, onRaw){
   return new Promise((resolve) => {
     let settled = false;
     const done = (v) => { if(settled) return; settled = true; resolve(v); };
@@ -8043,6 +8130,8 @@ function execInSandbox(code, timeoutMs){
     w.onmessage = (ev) => {
       const d = ev.data || {};
       cleanup();
+      /* onRaw 拿到未截断的原始回包（落盘桥用）；显示文本仍走下面的 1600 字口径。 */
+      if(typeof onRaw === "function"){ try{ onRaw(d); }catch(e){ console.warn("sandbox onRaw 失败", e); } }
       const out = String(d.logs || "").slice(0, 1600);
       if(!d.ok) return done("代码报错：" + String(d.err || "") + (out ? "\n（报错前的输出）\n" + out : ""));
       const ret = String(d.ret || "").slice(0, 1600);
@@ -8316,8 +8405,26 @@ const TOOL_RUNNERS = {
     // 这一行不该出现在对话里：它对用户没有意义，只是给检索用的
     return "标记完成：" + tags.join("、") + (sum ? "｜摘要：" + sum : "") + (why ? "｜理由：" + why : "");
   },
-  run_js(a){
-    return execInSandbox(String(a.code || ""), 3000);
+  async run_js(a, nid){
+    const code = String(a.code || "");
+    const bridge = !!S.cfg.jsBridge;
+    let raw = null;
+    const text = await execInSandbox(code, 3000, bridge ? (d) => { raw = d; } : null);
+    /* 单向落盘桥（默认关）：开着时把 return 全文经现有写侧闸门存进记事本/导出文件，
+       不经模型复述。落盘全文不受上下文 1600 字截断限制；全文也不塞回上下文。
+       关着时这里不挂 hook、不调闸门、不多一次写，行为与旧版逐字节一致。 */
+    if(bridge && raw && raw.ok && String(raw.ret || "") !== ""){
+      if(!requireConsent()) return text + "\n（落盘未执行：许可闸门未通过，已拦下。）";
+      const full = String(raw.ret || "");
+      const sink = ["note", "file"].indexOf(String(a.bridge || "file")) >= 0 ? String(a.bridge) : "file";
+      const res = sink === "note"
+        ? TOOL_RUNNERS.note_save({ title:String(a.name || a.title || "沙箱结果"), body:full }, nid)
+        : TOOL_RUNNERS.make_file({ name:String(a.name || "沙箱结果"), format:a.format || "txt", content:full }, nid);
+      /* 闸门拒绝（空内容/类型不对/找不到节点）不静默成功：信号并进工具回复。 */
+      const rejected = /没做成|是空的|不对|找不到|没有生成/.test(res);
+      return text + "\n（落盘" + (rejected ? "被闸门拦下：" : "已存：") + res + "）";
+    }
+    return text;
   },
   mem_forget(a){
     const k = String(a.text || "").trim();
@@ -8517,7 +8624,7 @@ function expandChain(chain){
        回喂只会让模型误以为上一轮调过 turn_tag，然后这一轮又调一次。 */
     const done = (n.trace || []).filter(t => t.state !== "run" && !t.hidden);
     if(!n.content && !done.length){
-      if(n.interrupted) out.push({ role:"assistant", content:"（这条回复被打断了，没有留下内容。）" });
+      if(n.interrupted) out.push({ role:"assistant", content:"（已中断：这条回复没有留下内容。）" });
       continue;
     }
     if(done.length){
@@ -8535,7 +8642,7 @@ function expandChain(chain){
        回灌层以前没跟——两边现在对齐。 */
     if(n.content) out.push({ role:"assistant",
       content: n.interrupted
-        ? "（这条回复被打断在半截，下面是没写完的片段，不是完整结论。）\n" + String(n.content)
+        ? "（已中断：这条回复停在半截，下面是没写完的片段，不是完整结论。）\n" + String(n.content)
         : n.content,
       _g:(n.tag && n.tag.sum) || "", _w:(n.tag && n.tag.why) || "" });
   }
@@ -9772,6 +9879,10 @@ async function assembleMsgs(s, chain, CAP, FMT, dry){
   const kwHead = [], plainHead = [], tailParts = [];
   /* 界面里写的那份优先，且不再把「我的设定」这一段算第二遍 */
   const typed = String(s.system || "").trim();
+  /* fork 承接：父会话压出的摘要作为新会话首条 system；全量历史不复制进来。 */
+  if(s.forkSummary && s.forkSummary.ok && s.forkSummary.text){
+    plainHead.unshift("【承接上一段对话的摘要】\n" + s.forkSummary.text);
+  }
   if(typed) plainHead.push(typed);
   sysPartsOf(s).forEach(p => {
     if(p.on === 0) return;
