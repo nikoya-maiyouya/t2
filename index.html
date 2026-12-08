@@ -2512,7 +2512,7 @@ const LS_KEY = "t2.v2";
 const LS_OLD = "t2.v1";
 
 let S = {
-  cfg: { base:"", key:"", model:"", mcp:[], search:true, look:null, wb:false, locModel:false, jsBridge:false, forkModel:"", imgCheck:false, vlModel:"", cache:false, providers:[], activePid:null },
+  cfg: { base:"", key:"", model:"", mcp:[], search:true, look:null, wb:false, locModel:false, jsBridge:false, forkModel:"", imgCheck:false, vlModel:"", embModel:"", imgModel:"", imgBase:"", cache:false, providers:[], activePid:null },
   sessions: [],
   currentId: null
 };
@@ -6133,18 +6133,17 @@ function provList(){ if(!Array.isArray(S.cfg.providers)) S.cfg.providers = []; r
 function provById(id){ return provList().find(p => p.id === id) || null; }
 function provHost(base){ const m = String(base || "").match(/^https?:\/\/([^\/]+)/); return m ? m[1] : String(base || ""); }
 function maskKey(k){ k = String(k || ""); if(!k) return "未填密钥"; if(k.length <= 7) return "sk-••••"; return k.slice(0, 3) + "••••" + k.slice(-4); }
-/* 错误正文脱敏：入可见区前抹掉整串 Key、sk- 串、Bearer 头、以及本容器 key 的前 6 位片段。
-   只作用于展示文本，不回写请求体。后 4 位片段过短、易与型号名等普通文本碰撞，
-   故不做后 4 位子串替换，避免把模型名误掩码。 */
+/* 错误正文脱敏：入可见区前抹掉整串 Key、sk- 整串、Bearer 头整串。
+   只作用于展示文本，不回写请求体。不做「前 6 位 / 后 4 位」子串级替换：
+   实测前 6 位过短，会把正文里正常的型号名 / 普通单词误掩码（如 key 前缀 abcdef
+   会误伤模型名 abcdef；尾 4 位 t-400 会误伤 reject-400）。整串匹配已足以拦截
+   完整 Key 泄露，子串误伤不可控，故一并取消。 */
 function scrubSecrets(text, apiKey){
   let t = String(text == null ? "" : text);
   t = t.replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, "Bearer ••••");
   t = t.replace(/sk-[A-Za-z0-9._\-]+/g, "sk-••••");
   const k = String(apiKey || "").trim();
-  if(k){
-    t = t.split(k).join("••••");
-    if(k.length >= 6) t = t.split(k.slice(0, 6)).join("••••");
-  }
+  if(k) t = t.split(k).join("••••");
   return t;
 }
 
@@ -7550,7 +7549,7 @@ function rdFillCfg(body){
       '<label class="swrow"><input type="checkbox" id="rdCfgLocModel" ' + (S.cfg.locModel ? "checked" : "") + '><span>允许用本机模型 <i>开启后不再每轮询问，装与启动由它自己完成；首次会申请通知权限</i></span></label>' +
       '<label class="swrow"><input type="checkbox" id="rdCfgJsBridge" ' + (S.cfg.jsBridge ? "checked" : "") + '><span>沙箱结果可落盘 <i>默认关。开后 run_js 的 return 值能直接存成本地文件/记事本，不经过模型复述；仍过同一道写入闸门</i></span></label>' +
       '<label class="swrow"><input type="checkbox" id="rdCfgCache" ' + (S.cfg.cache ? "checked" : "") + '><span>前缀缓存（cache_control） <i>默认关。仅对识别出支持该字段的模型打上缓存断点；不开就一律不发该字段</i></span></label>' +
-      '<label class="field"><span>向量模型</span><input id="rdCfgEmbModel" value="' + esc(S.cfg.embModel || "text-embedding-v4") + '" placeholder="text-embedding-v4"></label>' +
+      '<label class="field"><span>向量模型</span><input id="rdCfgEmbModel" value="' + esc(S.cfg.embModel || "") + '" placeholder="留空则关闭语义检索"></label>' +
       '<label class="field"><span>向量维度</span><input id="rdCfgEmbDim" value="' + esc(String(S.cfg.embDim || 512)) + '" placeholder="512" inputmode="numeric"><i>v4 支持 64–2048。512 维官方 CMTEB 检索 73.33 分，1024 维 73.98 分，差 0.65 分</i></label>' +
       '<label class="field"><span>复核模型</span><input id="rdCfgRRModel" value="' + esc(S.cfg.rrModel || "") + '" placeholder="留空则跟随主模型"></label>' +
       '<label class="field"><span>承接摘要模型</span><input id="rdCfgForkModel" value="' + esc(S.cfg.forkModel || "") + '" placeholder="留空则跟随复核模型"></label>' +
@@ -7583,7 +7582,7 @@ function rdFillCfg(body){
     S.cfg.locModel = !!$("rdCfgLocModel").checked;
     S.cfg.jsBridge = !!$("rdCfgJsBridge").checked;
     S.cfg.cache = !!$("rdCfgCache").checked;
-    S.cfg.embModel = $("rdCfgEmbModel").value.trim() || "text-embedding-v4";
+    S.cfg.embModel = $("rdCfgEmbModel").value.trim();
     S.cfg.embDim = Math.max(64, Math.min(2048, parseInt($("rdCfgEmbDim").value, 10) || 512));
     S.cfg.rrModel = $("rdCfgRRModel").value.trim();
     S.cfg.forkModel = $("rdCfgForkModel").value.trim();
@@ -8990,7 +8989,7 @@ async function callImageGenOnce(prompt, size, key, base){
       method:"POST",
       headers:{ "Content-Type":"application/json", "Authorization":"Bearer " + key },
       body: JSON.stringify({
-        model: (S.cfg.imgModel || "wan2.7-image"),
+        model: String(S.cfg.imgModel || "").trim(),
         input:{ messages:[{ role:"user", content:[{ text:prompt }] }] },
         parameters:{ size, n:1 }
       }),
@@ -9133,8 +9132,10 @@ const TOOL_RUNNERS = {
       let j = null;
       try{ j = JSON.parse(text); }catch(e){ j = null; }
       if(j && j.state === "ready" && j.base){
-        S.cfg.base = String(j.base).replace(/\/+$/, "");
-        if(j.model) S.cfg.model = String(j.model);
+        const ap = activeProvider();
+        const b = String(j.base).replace(/\/+$/, "");
+        if(ap){ ap.base = b; if(j.model) ap.model = String(j.model); }
+        else { S.cfg.base = b; if(j.model) S.cfg.model = String(j.model); }
         save(true);
       }
     }
@@ -9202,6 +9203,7 @@ const TOOL_RUNNERS = {
     const paint = () => { const c = cur(); if(c && c.id === sessId) renderMsgs(); };
     const key = String(S.cfg.imgKey || S.cfg.key || "").trim();
     if(!key) return "还没配图片模型的 Key，去汉堡菜单的设置里填一个";
+    if(!String(S.cfg.imgModel || "").trim() || !String(S.cfg.imgBase || "").trim()) return "未配置出图模型：去设置里填出图模型名与接口地址";
     /* 同一句描述在途时再发一次，会出两张付费图。挡一下。 */
     S._imgBusy = S._imgBusy || {};
     if(S._imgBusy[prompt]) return "这张图还在画，同一句描述别连发两次（会重复扣钱）";
@@ -9216,7 +9218,7 @@ const TOOL_RUNNERS = {
     paint(); save(true);
 
     const t0 = Date.now();
-    const base = String(S.cfg.imgBase || "https://dashscope.aliyuncs.com/api/v1").replace(/\/+$/,"");
+    const base = String(S.cfg.imgBase || "").replace(/\/+$/,"");
     let url = "";
     try{
       const g = await callImageGenOnce(prompt, size, key, base);
@@ -10072,7 +10074,8 @@ async function embPost(url, key, body, root, pick){
 async function embEmbedRaw(texts){
   const key = String(S.cfg.embKey || S.cfg.key || "").trim();
   if(!key) throw new Error("EMB_NOKEY");
-  const model = String(S.cfg.embModel || "text-embedding-v4");
+  const model = String(S.cfg.embModel || "").trim();
+  if(!model) throw new Error("EMB_NOCFG：未配置向量模型");
   /* 两个端点的参数名不一样：OpenAI 兼容叫 dimensions（复数），
      DashScope 原生叫 dimension（单数）。传错了不会报错，会直接按默认 1024 返回，
      然后维度一变，所有历史向量全部作废——所以两边都显式带。 */
@@ -10212,7 +10215,10 @@ async function recallMem(scan, prev){
   if(!list.length) return [];
   const kw = kwRecall(scan);
   let sem = null;
-  if(S.cfg.memSem !== false) sem = await semRecall(scan, list);
+  if(S.cfg.memSem !== false){
+    if(!String(S.cfg.embModel || "").trim()){ S._embErr = "未配置向量模型，语义检索已关闭"; sem = null; }
+    else sem = await semRecall(scan, list);
+  }
   const fused = fuseRecall(kw, sem);
   if(!fused.length) return [];
   let keep = fused.slice(0, MEM_PICK_MAX);
