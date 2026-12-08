@@ -284,6 +284,16 @@ body{background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:16.
 .att img{display:block;width:62px;height:62px;object-fit:cover}
 .att .an{font-size:11.5px;color:var(--ink-4);max-width:126px;min-width:56px;height:62px;display:flex;align-items:center;padding:0 22px 0 8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .att .ax{position:absolute;top:2px;right:2px;width:18px;height:18px;border-radius:50%;background:rgba(33,30,25,.62);color:#fff;border:0;font-size:11px;line-height:1;display:grid;place-items:center;cursor:pointer;font-family:var(--sans)}
+.pick-panel{margin:0 2px 8px;border:1px solid var(--line);border-radius:var(--r-s);background:var(--card);padding:9px 10px}
+.pick-panel .pp-title{font-size:12px;color:var(--ink-3);margin-bottom:6px;line-height:1.5}
+.pick-panel .pp-row{display:flex;align-items:center;gap:8px;padding:6px 2px;border-top:1px solid var(--line-2)}
+.pick-panel .pp-row input[type=checkbox]{flex:none;width:17px;height:17px}
+.pick-panel .pp-nm{flex:1;min-width:0;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pick-panel .pp-meta{font-size:11px;color:var(--ink-4);flex:none;font-variant-numeric:tabular-nums}
+.pick-panel .pp-row.off{opacity:.45}
+.pick-panel .pp-act{display:flex;gap:8px;margin-top:9px}
+.pick-panel .pp-act button{flex:1;padding:9px;border-radius:var(--r-s);border:1px solid var(--line);background:var(--bg);font-size:13.5px;font-family:var(--sans);cursor:pointer}
+.pick-panel .pp-act .pp-ok{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
 .bubble-me .att-row{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:7px}
 .bubble-me .att-row img{width:104px;height:104px;object-fit:cover;border-radius:6px;display:block}
 .bubble-me .att-row .fn{font-size:12px;color:var(--ink-3);border:1px solid var(--line-2);border-radius:4px;padding:2px 7px}
@@ -654,9 +664,13 @@ input::-moz-selection,textarea::-moz-selection{background:transparent;color:inhe
       <main class="msgs" id="msgs"></main>
       <div class="dock">
         <div class="atts" id="atts"></div>
+        <div id="pickPanel" class="pick-panel" hidden></div>
         <div class="composer">
           <button id="add" aria-label="加附件">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
+          </button>
+          <button id="addMulti" aria-label="从文件夹挑文件（跨目录多选）" title="从文件夹挑文件（跨目录多选；不是整目录遍历，目录树选择是二期）">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
           </button>
           <textarea id="input" rows="1" placeholder="说点什么" enterkeyhint="enter"></textarea>
           <button id="send" aria-label="发送" disabled>
@@ -680,6 +694,7 @@ input::-moz-selection,textarea::-moz-selection{background:transparent;color:inhe
 </div>
 <div class="banner" id="banner"></div>
 <input type="file" id="file" multiple accept="image/*,.txt,.md,.csv,.json,.log,.yml,.yaml,.js,.ts,.py,.html,.css,.docx,.xlsx,.xls" hidden>
+<input type="file" id="fileMulti" multiple accept="image/*,.txt,.md,.csv,.json,.log,.yml,.yaml,.js,.ts,.py,.html,.css,.docx,.xlsx,.xls" hidden>
 
 <div class="scrim" id="scrim"></div>
 <aside class="drawer" id="drawer">
@@ -2491,7 +2506,7 @@ const LS_KEY = "t2.v2";
 const LS_OLD = "t2.v1";
 
 let S = {
-  cfg: { base:"https://dashscope.aliyuncs.com/compatible-mode/v1", key:"", model:"qwen4-max", mcp:[], search:true, look:null, wb:false, locModel:false, jsBridge:false, forkModel:"" },
+  cfg: { base:"https://dashscope.aliyuncs.com/compatible-mode/v1", key:"", model:"qwen4-max", mcp:[], search:true, look:null, wb:false, locModel:false, jsBridge:false, forkModel:"", imgCheck:false, vlModel:"qwen3-vl-plus" },
   sessions: [],
   currentId: null
 };
@@ -3868,7 +3883,19 @@ function titleOf(s){
     4768/4777 的实际实现不符，注释已同步。） */
 const ATT_MAX = 50 * 1024 * 1024;   // 原来 6MB，把手机原图整类挡住了
 const ATT_TXT = 30000;
+/* 20261208 D：新「从文件夹挑文件」入口口径，与旧拖拽/粘贴/选择器路径并存，不替换旧口径。
+   旧路径：单文件 50MB 门 ATT_MAX、文本 3 万字截断 ATT_TXT，原样保留。
+   新路径（勾选清单确认后）：单文件 200KB 软门（超限仍解析但截断并标注）、文本 20 万字截断。 */
+const FILE_MAX_BYTES = 200 * 1024;
+const FILE_MAX_CHARS = 200000;
 let pending = [];
+/* 新入口的勾选清单候选：File 对象 + 元数据；点「加入附件」确认后才进 pending。
+   敏感后缀在清单渲染层就剔除，不出现、不可勾选，不是选了再拒。 */
+let pickList = [];
+function attSensitive(name){
+  const n = String(name || "");
+  return /^\.env(\.|$)/i.test(n) || /\.key$/i.test(n) || /\.pem$/i.test(n) || /^id_rsa/i.test(n);
+}
 
 function shrinkImage(file){
   return new Promise((res, rej) => {
@@ -3935,35 +3962,47 @@ async function xlsxToText(file){
   return parts.join("\n\n").trim();
 }
 
-async function takeFiles(files){
+/* 旧路径（附件按钮 / 拖拽 / 粘贴）：50MB 门 + 3 万字截断，口径不变。 */
+async function takeFiles(files){ await processFiles(files, "legacy"); }
+/* 新路径（勾选清单确认后）：200KB 软门 + 20 万字截断，标注与旧口径区分。 */
+async function takePicked(files){ await processFiles(files, "pick"); }
+
+async function processFiles(files, mode){
+  const pick = mode === "pick";
+  const maxBytes = pick ? FILE_MAX_BYTES : ATT_MAX;
+  const maxChars = pick ? FILE_MAX_CHARS : ATT_TXT;
   for(const f of files || []){
     if(pending.length >= 4){ showBanner("一条消息最多挂 4 个附件"); break; }
     const isImg = /^image\//.test(f.type || "") || /\.(png|jpe?g|webp|gif|bmp|heic)$/i.test(f.name || "");
     /* 图片一律走压缩，不看原始大小：相机原图动辄二三十兆，压完只有几百 K，
        在这儿拦掉等于把整类正常使用挡在门外。非图片才设宽门，那是防读崩，不是省钱。 */
-    if(!isImg && f.size >= ATT_MAX){ showBanner("「" + f.name + "」有 " + (f.size/1048576).toFixed(1) + "MB，超过 " + Math.round(ATT_MAX/1048576) + "MB 上限，读不动"); continue; }
+    if(!isImg && f.size >= maxBytes){
+      if(pick){
+        /* 200KB 软门：不直接拒收，解析后按 20 万字截断并标注（见文本分支） */
+      }else{
+        showBanner("「" + f.name + "」有 " + (f.size/1048576).toFixed(1) + "MB，超过 " + Math.round(ATT_MAX/1048576) + "MB 上限，读不动"); continue;
+      }
+    }
     /* 图片走压缩，但也不能无限大：40MB 以上的图压到 320 宽没有意义，
        解出来先把内存吃掉。 */
     if(isImg && f.size > 40 * 1024 * 1024){ showBanner("「" + f.name + "」有 " + Math.round(f.size/1048576) + "MB，太大了，先自己缩一下"); continue; }
     if(pending.some(p => p.name === f.name)){ showBanner("「" + f.name + "」已经挂上了"); continue; }
+    const oversize = pick && !isImg && f.size >= FILE_MAX_BYTES;
     try{
       if(/^image\//.test(f.type || "")){
         pending.push({ kind:"image", name:f.name, data: await shrinkImage(f) });
       }else if(/\.docx$/i.test(f.name || "")){
         const t = await docxToText(f);
         if(!t){ showBanner("「" + f.name + "」里没读到文字（可能全是图片）"); continue; }
-        pending.push({ kind:"text", name:f.name, text: t });
+        pushTextAtt(f.name, t, pick, maxChars, oversize);
       }else if(/\.(xlsx|xls)$/i.test(f.name || "")){
         const t = await xlsxToText(f);
         if(!t){ showBanner("「" + f.name + "」里没有内容"); continue; }
-        pending.push({ kind:"text", name:f.name, text: t });
+        pushTextAtt(f.name, t, pick, maxChars, oversize);
       }else if(/^text\//.test(f.type || "") || /\.(txt|md|csv|json|log|ya?ml|js|ts|py|html|css|xml|ini|conf)$/i.test(f.name || "")){
         const t = await f.text();
         if(!String(t).trim()){ showBanner("「" + f.name + "」是空文件，里面没有内容"); continue; }
-        /* ATT_TXT 是单条文本进上下文的预算：不截断，一个 40MB 的日志会直接把整轮撑爆 */
-        const cut = String(t).length > ATT_TXT;
-        pending.push({ kind:"text", name:f.name, text: cut ? String(t).slice(0, ATT_TXT) : String(t) });
-        if(cut) showBanner("「" + f.name + "」太长，只读了前 " + (ATT_TXT/1000) + " 千字");
+        pushTextAtt(f.name, t, pick, maxChars, oversize);
       }else{
         showBanner("「" + f.name + "」这个格式读不了。现在能读：图片、纯文本、Word(.docx)、Excel(.xlsx/.xls)");
       }
@@ -3978,6 +4017,68 @@ async function takeFiles(files){
   renderAtts(); syncSend();
 }
 
+function pushTextAtt(name, t, pick, maxChars, oversize){
+  const cut = String(t).length > maxChars;
+  pending.push({ kind:"text", name, text: cut ? String(t).slice(0, maxChars) : String(t),
+                 source: pick ? "pick" : "legacy", cut, cutChars: cut ? maxChars : 0, oversize });
+  if(cut) showBanner("「" + name + "」太长，只读了前 " + (maxChars/10000) + " 万字" + (oversize ? "（超过 200KB 上限）" : ""));
+  else if(oversize) showBanner("「" + name + "」超过 200KB，已按上限读取");
+}
+
+/* 勾选清单：新入口选完先列候选，逐个勾选确认后才解析进 pending。
+   敏感后缀（.env / *.key / *.pem / id_rsa*）在渲染层剔除，不出现、不可勾选。 */
+function openPickList(files){
+  pickList = [];
+  for(const f of Array.prototype.slice.call(files || [])){
+    if(attSensitive(f.name)) continue;
+    const dup = pending.some(p => p.name === f.name);
+    pickList.push({ file:f, name:f.name, size:f.size, type:f.type || "", checked:!dup, dup });
+  }
+  renderPickPanel();
+  if(!pickList.length) showBanner("所选文件里没有可加入的内容（敏感配置文件已自动排除）");
+}
+
+function renderPickPanel(){
+  const box = $("pickPanel");
+  if(!box) return;
+  if(!pickList.length){ box.hidden = true; box.innerHTML = ""; return; }
+  box.hidden = false;
+  const fmt = (n) => n >= 1048576 ? (n/1048576).toFixed(1) + "MB" : Math.max(1, Math.round(n/1024)) + "KB";
+  box.innerHTML = "";
+  const title = document.createElement("div");
+  title.className = "pp-title";
+  title.textContent = "勾选要加入对话的文件（跨目录多选；已挂上的不可重复加入。这不是整目录遍历，目录树选择是二期）";
+  box.appendChild(title);
+  pickList.forEach((p) => {
+    const row = document.createElement("label");
+    row.className = "pp-row" + (p.dup ? " off" : "");
+    const cb = document.createElement("input");
+    cb.type = "checkbox"; cb.checked = p.checked; cb.disabled = p.dup;
+    cb.onchange = () => { p.checked = cb.checked; };
+    const nm = document.createElement("span"); nm.className = "pp-nm"; nm.textContent = p.name; nm.title = p.name;
+    const meta = document.createElement("span"); meta.className = "pp-meta";
+    meta.textContent = (p.dup ? "已挂上 · " : "") + fmt(p.size);
+    row.appendChild(cb); row.appendChild(nm); row.appendChild(meta);
+    box.appendChild(row);
+  });
+  const act = document.createElement("div"); act.className = "pp-act";
+  const ok = document.createElement("button"); ok.type = "button"; ok.className = "pp-ok";
+  const n = pickList.filter(p => p.checked && !p.dup).length;
+  ok.textContent = "加入 " + n + " 个附件";
+  ok.onclick = confirmPick;
+  const cancel = document.createElement("button"); cancel.type = "button";
+  cancel.textContent = "取消";
+  cancel.onclick = () => { pickList = []; renderPickPanel(); };
+  act.appendChild(ok); act.appendChild(cancel);
+  box.appendChild(act);
+}
+
+async function confirmPick(){
+  const chosen = pickList.filter(p => p.checked && !p.dup).map(p => p.file);
+  pickList = []; renderPickPanel();
+  if(chosen.length) await takePicked(chosen);
+}
+
 function renderAtts(){
   const box = $("atts");
   box.innerHTML = "";
@@ -3989,7 +4090,8 @@ function renderAtts(){
       el.appendChild(im);
     }else{
       const n = document.createElement("div"); n.className = "an";
-      n.textContent = a.name; n.title = a.name;
+      const tag = a.cut ? "（前 " + (a.cutChars/10000) + " 万字）" : (a.oversize ? "（超 200KB）" : "");
+      n.textContent = a.name + tag; n.title = a.name + tag;
       el.appendChild(n);
     }
     const x = document.createElement("button");
@@ -3997,6 +4099,61 @@ function renderAtts(){
     x.onclick = () => { pending.splice(i, 1); renderAtts(); syncSend(); };
     el.appendChild(x);
     box.appendChild(el);
+  });
+}
+
+/* 多文件附件：发送前编排层先调一次便宜模型做逐文件摘要，摘要进上下文，不把多份全文堆进 system。
+   失败（无 key / HTTP / 解析失败）降级：保留全文并按旧 3 万字口径截断，标 fallback，不静默丢文件。 */
+async function summarizeAttachments(attList){
+  const texts = attList.filter(a => a.kind === "text");
+  if(texts.length < 2) return;
+  const key = String(S.cfg.key || "").trim();
+  if(!key){ markAttFallback(texts, "无 Key，未做摘要"); return; }
+  const model = String(S.cfg.forkModel || S.cfg.rrModel || "qwen3.5-flash");
+  const base = String(S.cfg.base || "").replace(/\/+$/, "");
+  const body = texts.map((a, i) => (i + 1) + ". 文件名：" + a.name + "\n" + String(a.text || "").slice(0, 8000)).join("\n\n");
+  const SYS = "你在给聊天客户端整理一批随消息附上的文件。逐个文件压成一段不超过 120 字的摘要："
+    + "保留关键事实、数据、结论；不要客套，不要补原文没有的信息。"
+    + '只输出一行 JSON 数组，不要解释：[{"name":"文件名","summary":"摘要"}]';
+  const USR = "文件：\n" + body;
+  try{
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 20000);
+    let txt = "";
+    try{
+      const r = await fetch(base + "/chat/completions", {
+        method:"POST",
+        headers:{ "Content-Type":"application/json", "Authorization":"Bearer " + key },
+        body: JSON.stringify({ model, temperature:0, max_tokens:600,
+          messages:[{ role:"system", content:SYS }, { role:"user", content:USR }] }),
+        signal: ctrl.signal
+      });
+      if(!r.ok) throw new Error("ATT_HTTP_" + r.status);
+      const j = await r.json();
+      txt = String((j.choices && j.choices[0].message && j.choices[0].message.content) || "");
+    }finally{ clearTimeout(timer); }
+    const m = txt.match(/\[[\s\S]*\]/);
+    if(!m) throw new Error("ATT_NOJSON");
+    const arr = JSON.parse(m[0]);
+    const map = {};
+    (Array.isArray(arr) ? arr : []).forEach(o => { if(o && o.name) map[String(o.name)] = String(o.summary || ""); });
+    let okN = 0;
+    texts.forEach(a => {
+      const sm = map[a.name];
+      if(sm && sm.trim()){ a.summary = sm.trim(); a.summarized = true; okN++; }
+    });
+    if(!okN) throw new Error("ATT_EMPTY");
+  }catch(e){
+    markAttFallback(texts, String((e && e.message) || e).slice(0, 60));
+  }
+}
+
+function markAttFallback(texts, reason){
+  texts.forEach(a => {
+    a.fallback = true;
+    a.fallbackReason = reason;
+    const t = String(a.text || "");
+    if(t.length > ATT_TXT) a.text = t.slice(0, ATT_TXT);   /* 降级回旧 3 万字口径 */
   });
 }
 
@@ -4009,7 +4166,8 @@ function userContent(n){
   if(n.content) parts.push({ type:"text", text:n.content });
   at.forEach(a => {
     if(a.kind === "image") parts.push({ type:"image_url", image_url:{ url:a.data } });
-    else parts.push({ type:"text", text:"[附件 " + a.name + "]\n" + (a.text || "") });
+    else if(a.summary) parts.push({ type:"text", text:"[附件摘要 " + a.name + "]\n" + a.summary });
+    else parts.push({ type:"text", text:"[附件" + (a.fallback ? "·摘要失败按截断全文" : "") + " " + a.name + "]\n" + (a.text || "") });
   });
   if(!parts.length) parts.push({ type:"text", text:"（附件）" });
   return parts;
@@ -6773,6 +6931,8 @@ function rdFillCfg(body){
       '<label class="field"><span>向量维度</span><input id="rdCfgEmbDim" value="' + esc(String(S.cfg.embDim || 512)) + '" placeholder="512" inputmode="numeric"><i>v4 支持 64–2048。512 维官方 CMTEB 检索 73.33 分，1024 维 73.98 分，差 0.65 分</i></label>' +
       '<label class="field"><span>复核模型</span><input id="rdCfgRRModel" value="' + esc(S.cfg.rrModel || "qwen3.5-flash") + '" placeholder="qwen3.5-flash"></label>' +
       '<label class="field"><span>承接摘要模型</span><input id="rdCfgForkModel" value="' + esc(S.cfg.forkModel || "") + '" placeholder="随复核模型（qwen3.5-flash）"></label>' +
+      '<label class="swrow"><input type="checkbox" id="rdCfgImgCheck" ' + (S.cfg.imgCheck ? "checked" : "") + '><span>出图后视觉自检 <i>默认关。开后每张图回送一次视觉模型，对照描述核对构图/主体/文字；不合格原样重画一次；判定记录不进对话历史</i></span></label>' +
+      '<label class="field"><span>视觉判定模型</span><input id="rdCfgVlModel" value="' + esc(S.cfg.vlModel || "qwen3-vl-plus") + '" placeholder="qwen3-vl-plus（省钱备选 qwen3-vl-flash）"></label>' +
       '<p class="sheet-sub" id="rdMemVecState"></p>' +
       '<div class="mcp-row"><button id="rdMemOpen">看看记住了什么</button><span id="rdMemCount" class="mcp-state">' + memAll().length + ' 条 · 桥 ' + (S.bridge || []).length + ' 条</span></div>');
   $("rdMemOpen").onclick = () => sheetMem();
@@ -6797,6 +6957,8 @@ function rdFillCfg(body){
     S.cfg.embDim = Math.max(64, Math.min(2048, parseInt($("rdCfgEmbDim").value, 10) || 512));
     S.cfg.rrModel = $("rdCfgRRModel").value.trim() || "qwen3.5-flash";
     S.cfg.forkModel = $("rdCfgForkModel").value.trim();
+    S.cfg.imgCheck = !!$("rdCfgImgCheck").checked;
+    S.cfg.vlModel = $("rdCfgVlModel").value.trim() || "qwen3-vl-plus";
     S._rrModelFix = ""; S._embDead = 0; S._rrCache = {}; S._embNative = 0;   // 换过模型/地址就重试一次
     save(true); syncSend(); setHint();
     showBanner("设置已保存");
@@ -7934,6 +8096,9 @@ async function send(){
     }catch(e){ console.warn("wbOnUserTurn", e); }
   }
   if(pending.length){
+    if(pending.filter(a => a.kind === "text").length >= 2){
+      await summarizeAttachments(pending);   /* 多文件先摘要再注入；失败降级为截断全文，不静默空注入 */
+    }
     s.nodes[userId].att = pending.slice();
     pending = []; renderAtts();
   }
@@ -8171,6 +8336,91 @@ function memAll(){
 }
 function bridgeMem(){ S.bridge = S.bridge || []; return S.bridge; }
 
+/* 20261208 E：生图单次调用抽出，供首画与失败重画复用，不复制 fetch 体。 */
+async function callImageGenOnce(prompt, size, key, base){
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 90000);
+  try{
+    const r = await fetch(base + "/services/aigc/multimodal-generation/generation", {
+      method:"POST",
+      headers:{ "Content-Type":"application/json", "Authorization":"Bearer " + key },
+      body: JSON.stringify({
+        model: (S.cfg.imgModel || "wan2.7-image"),
+        input:{ messages:[{ role:"user", content:[{ text:prompt }] }] },
+        parameters:{ size, n:1 }
+      }),
+      signal: ctrl.signal
+    });
+    const txt = await r.text().catch(() => "");
+    if(!r.ok) throw { code: (r.status === 403 || /quota|exceed|limit/i.test(txt)) ? "IMG_QUOTA" : "IMG_NET", raw: txt };
+    let j;
+    try{ j = JSON.parse(txt); }catch(_){ throw { code:"IMG_BAD", raw: txt.slice(0,200) }; }
+    const ch = (j.output && j.output.choices && j.output.choices[0]) || {};
+    const cont = (ch.message && ch.message.content) || [];
+    const hit = cont.find(c => c && (c.image || c.url));
+    if(!hit) throw { code:"IMG_REFUSE", raw: txt };
+    return { url: hit.image || hit.url };
+  }finally{ clearTimeout(timer); }
+}
+
+function blobToDataURL(blob){
+  return new Promise((res, rej) => {
+    const fr = new FileReader();
+    fr.onload = () => res(String(fr.result || ""));
+    fr.onerror = () => rej(fr.error);
+    fr.readAsDataURL(blob);
+  });
+}
+
+/* 20261208 E：出图后视觉自检。判定请求与判定图只在本函数内使用：
+   不写 nodes、不进 assembleMsgs、不进消息历史；判定结果只挂内存表 S._imgChecks，不落 IDB。
+   任何异常（无 key / HTTP / 超时 / JSON 解析失败）都降级放过：不重画、不卡出图。 */
+async function checkImageOnce(img, prompt){
+  const key = String(S.cfg.key || "").trim();
+  if(!key) return { pass:true, degraded:"no-key" };
+  const model = String(S.cfg.vlModel || "qwen3-vl-plus");
+  const base = String(S.cfg.base || "").replace(/\/+$/, "");
+  let imgUrl = String(img.url || "");
+  if(!/^https?:/i.test(imgUrl)){
+    try{
+      const rec = await imgGet(img.id);
+      if(rec && rec.full) imgUrl = await blobToDataURL(rec.full);
+    }catch(_){ imgUrl = ""; }
+  }
+  if(!imgUrl) return { pass:true, degraded:"no-image" };
+  const SYS = "你是图片自检员。对照下方生图描述，只检查三项："
+    + "①构图：主体位置、画面平衡、有无明显残缺或多余元素；"
+    + "②主体：描述里的人/物/数量/属性是否都在，有没有画错对象；"
+    + "③文字：图中出现的文字是否可读、与描述一致（描述没要求文字则此项视为通过）。"
+    + "三项任一不达标即整体不通过。只回一行 JSON，不要解释："
+    + '{"pass":true/false,"composition":true/false,"subject":true/false,"text":true/false,"reason":"二十字以内"}';
+  const USR = "生图描述：" + prompt;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
+  try{
+    const r = await fetch(base + "/chat/completions", {
+      method:"POST",
+      headers:{ "Content-Type":"application/json", "Authorization":"Bearer " + key },
+      body: JSON.stringify({ model, temperature:0, max_tokens:120,
+        messages:[{ role:"system", content:SYS },
+                  { role:"user", content:[{ type:"text", text:USR },
+                                           { type:"image_url", image_url:{ url:imgUrl } }] }] }),
+      signal: ctrl.signal
+    });
+    if(!r.ok) return { pass:true, degraded:"http-" + r.status };
+    const j = await r.json();
+    const txt = String((j.choices && j.choices[0].message && j.choices[0].message.content) || "");
+    const m = txt.match(/\{[\s\S]*\}/);
+    if(!m) return { pass:true, degraded:"no-json", raw: txt.slice(0,80) };
+    const o = JSON.parse(m[0]);
+    const pass = o.pass !== false && o.composition !== false && o.subject !== false && o.text !== false;
+    return { pass, composition:o.composition !== false, subject:o.subject !== false,
+             text:o.text !== false, reason:String(o.reason || "").slice(0,20), model };
+  }catch(e){
+    return { pass:true, degraded: String((e && e.message) || e).slice(0,60) };
+  }finally{ clearTimeout(timer); }
+}
+
 const TOOL_RUNNERS = {
   /* 知识域只属于这一段对话：模型自己开或关，改完立刻生效，别的对话不动。 */
   wb_set(a, nid){
@@ -8321,31 +8571,11 @@ const TOOL_RUNNERS = {
     paint(); save(true);
 
     const t0 = Date.now();
+    const base = String(S.cfg.imgBase || "https://dashscope.aliyuncs.com/api/v1").replace(/\/+$/,"");
     let url = "";
     try{
-      const base = String(S.cfg.imgBase || "https://dashscope.aliyuncs.com/api/v1").replace(/\/+$/,"");
-      const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), 90000);
-      const r = await fetch(base + "/services/aigc/multimodal-generation/generation", {
-        method:"POST",
-        headers:{ "Content-Type":"application/json", "Authorization":"Bearer " + key },
-        body: JSON.stringify({
-          model: (S.cfg.imgModel || "wan2.7-image"),
-          input:{ messages:[{ role:"user", content:[{ text:prompt }] }] },
-          parameters:{ size, n:1 }
-        }),
-        signal: ctrl.signal
-      });
-      clearTimeout(timer);
-      const txt = await r.text().catch(()=> "");
-      if(!r.ok) throw { code: (r.status === 403 || /quota|exceed|limit/i.test(txt)) ? "IMG_QUOTA" : "IMG_NET", raw: txt };
-      let j;
-      try{ j = JSON.parse(txt); }catch(_){ throw { code:"IMG_BAD", raw: txt.slice(0,200) }; }
-      const ch = (j.output && j.output.choices && j.output.choices[0]) || {};
-      const cont = (ch.message && ch.message.content) || [];
-      const hit = cont.find(c => c && (c.image || c.url));
-      if(!hit) throw { code:"IMG_REFUSE", raw: txt };
-      url = hit.image || hit.url;
+      const g = await callImageGenOnce(prompt, size, key, base);
+      url = g.url;
       img.url = url; img.state = "ok"; img.ms = Date.now() - t0;
     }catch(e){
       img.state = "err";
@@ -8356,6 +8586,24 @@ const TOOL_RUNNERS = {
       return "图没画出来（" + img.code + "）。跟他说清楚为什么，别假装已经画了。";
     }
     paint(); save(true);
+
+    /* 视觉自检（默认关）：开则判一次；仅 fail 时同 prompt 原样重画一次，第二次不再判定。
+       判定请求/图不进 nodes 与上下文；判定结果只存内存表 S._imgChecks，不写 IDB。 */
+    if(S.cfg.imgCheck === true && img.state === "ok"){
+      let verdict;
+      try{ verdict = await checkImageOnce(img, prompt); }
+      catch(_){ verdict = { pass:true, degraded:"exception" }; }
+      (S._imgChecks = S._imgChecks || {})[img.id] = verdict;
+      if(verdict && verdict.pass === false){
+        try{
+          const g2 = await callImageGenOnce(prompt, size, key, base);
+          url = g2.url; img.url = url; img.ms = Date.now() - t0; img.retried = true;
+        }catch(e2){
+          img.retryErr = (e2 && e2.code) || "IMG_NET";
+        }
+        paint(); save(true);
+      }
+    }
 
     /* 存档：链接明天就过期，这一抓决定了这张图还能不能活过今晚。 */
     try{
@@ -10390,12 +10638,19 @@ function bind(){
   });
   $("send").onclick = send;
   $("add").onclick = () => $("file").click();
+  $("addMulti").onclick = () => $("fileMulti").click();
   // 先把 FileList 复制成真数组再清空 input：
   // takeFiles 是异步的（图片要压缩），直接清空会让第二张之后的文件读不到。
   $("file").onchange = (e) => {
     const fs = Array.prototype.slice.call(e.target.files || []);
     e.target.value = "";
     takeFiles(fs);
+  };
+  // 新入口：跨目录多选（同一次选择可挑不同文件夹），选完先进勾选清单，确认后才解析。
+  $("fileMulti").onchange = (e) => {
+    const fs = Array.prototype.slice.call(e.target.files || []);
+    e.target.value = "";
+    openPickList(fs);
   };
   $("input").addEventListener("paste", (e) => {
     const items = (e.clipboardData && e.clipboardData.items) || [];
