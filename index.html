@@ -284,6 +284,7 @@ body{background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:16.
 .att img{display:block;width:62px;height:62px;object-fit:cover}
 .att .an{font-size:11.5px;color:var(--ink-4);max-width:126px;min-width:56px;height:62px;display:flex;align-items:center;padding:0 22px 0 8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .att .ax{position:absolute;top:2px;right:2px;width:18px;height:18px;border-radius:50%;background:rgba(33,30,25,.62);color:#fff;border:0;font-size:11px;line-height:1;display:grid;place-items:center;cursor:pointer;font-family:var(--sans)}
+.att .att-ph{background:repeating-linear-gradient(45deg,var(--card),var(--card) 6px,var(--line-2) 6px,var(--line-2) 7px);color:var(--ink-3);white-space:normal;line-height:1.35;display:flex;align-items:center;justify-content:center;text-align:center;padding:0 8px}
 .pick-panel{margin:0 2px 8px;border:1px solid var(--line);border-radius:var(--r-s);background:var(--card);padding:9px 10px}
 .pick-panel .pp-title{font-size:12px;color:var(--ink-3);margin-bottom:6px;line-height:1.5}
 .pick-panel .pp-row{display:flex;align-items:center;gap:8px;padding:6px 2px;border-top:1px solid var(--line-2)}
@@ -2511,7 +2512,7 @@ const LS_KEY = "t2.v2";
 const LS_OLD = "t2.v1";
 
 let S = {
-  cfg: { base:"https://dashscope.aliyuncs.com/compatible-mode/v1", key:"", model:"qwen4-max", mcp:[], search:true, look:null, wb:false, locModel:false, jsBridge:false, forkModel:"", imgCheck:false, vlModel:"qwen3-vl-plus" },
+  cfg: { base:"", key:"", model:"", mcp:[], search:true, look:null, wb:false, locModel:false, jsBridge:false, forkModel:"", imgCheck:false, vlModel:"", cache:false, providers:[], activePid:null },
   sessions: [],
   currentId: null
 };
@@ -2696,6 +2697,7 @@ async function load(){
   }
   S.sessions.forEach(migrate);
   migrateLegacyWb();   /* v12: 旧 cfg.wb 一次性迁到 wbMode，迁完删旧键 */
+  migrateProviders();  /* 多线路：旧单值一次性包装成 legacy 容器 */
   /* 上次退出/切走时可能正卡在流式里：streaming 是持久化字段，
      不清掉的话回来这轮会永远停在"思考中"、按钮还挂着停止态，点也没反应。 */
   S.sessions.forEach(s => {
@@ -2751,6 +2753,23 @@ function migrateLegacyWb(){
   });
   delete S.cfg.wb;
   S._wbMigrated = true;
+}
+/* 多线路容器一次性迁移：老存档的单一 base/key/model 包装成一条 id=legacy 的容器，
+   label「默认线路」；不覆盖、不丢字段。带 _pidMigrated 标记，重复进入不再迁。 */
+function migrateProviders(){
+  if(!S.cfg) return;
+  if(!Array.isArray(S.cfg.providers)) S.cfg.providers = [];
+  if(S.cfg._pidMigrated) return;
+  const legBase = String(S.cfg.base || "").replace(/\/+$/,"");
+  const legKey = String(S.cfg.key || "").trim();
+  const legModel = String(S.cfg.model || "");
+  if(legBase || legKey || legModel){
+    if(!S.cfg.providers.some(p => p.id === "legacy")){
+      S.cfg.providers.unshift({ id:"legacy", label:"默认线路", base:legBase, key:legKey, model:legModel });
+    }
+    if(!S.cfg.activePid) S.cfg.activePid = "legacy";
+  }
+  S.cfg._pidMigrated = true;
 }
 let saveTimer = 0, saving = 0, saveFailShown = 0;
 function save(now_){
@@ -2810,14 +2829,34 @@ const TRASH_DAYS = Math.round(TRASH_MS / 86400000);
 
 /* 每会话接口：会话里填了就用会话的，空着回落全局。
    这样同一个客户端能同时挂百炼、DeepSeek、智谱，互不干扰。 */
-function apiOf(s){
+/* 接口解析：会话级覆盖 > 当前选中容器 > 旧全局单值（legacy 兜底）。
+   模型名解析不到就返回空串，由发送前拦截处理，不再塞任何兜底型号名。 */
+function resolveProvider(s){
   const a = (s && s.api) || {};
-  return {
-    base: String(a.base || S.cfg.base || "").replace(/\/+$/, ""),
-    key: String(a.key || S.cfg.key || "").trim(),
-    model: String(a.model || S.cfg.model || "qwen4-max")
-  };
+  const aBase = String(a.base || "").replace(/\/+$/,"");
+  const aModel = String(a.model || "").trim();
+  /* 会话级整条回落：base 与 model 都填了才算完整；只填一半视为不完整，整体回落当前容器，
+     不留「base 是 A 家、model 是 B 家」的串台半条。 */
+  if(aBase && aModel){
+    return { base:aBase, key:String(a.key || "").trim(), model:aModel };
+  }
+  const provs = Array.isArray(S.cfg.providers) ? S.cfg.providers : [];
+  let p = null;
+  if(S.cfg.activePid){ p = provs.find(x => x.id === S.cfg.activePid) || null; }
+  if(!p && provs.length) p = provs[0];   /* activePid 指向已删 id → 回落第一条，不报错 */
+  if(p) return { base:String(p.base || "").replace(/\/+$/,""),
+                 key:String(p.key || "").trim(), model:String(p.model || "") };
+  return { base:String(S.cfg.base || "").replace(/\/+$/,""),
+           key:String(S.cfg.key || "").trim(), model:String(S.cfg.model || "") };
 }
+/* 当前生效容器：activePid 优先，缺失回落第一条；没有容器返回 null（读 legacy 单值）。 */
+function activeProvider(){
+  const provs = provList();
+  let p = S.cfg.activePid ? provs.find(x => x.id === S.cfg.activePid) : null;
+  if(!p && provs.length) p = provs[0];
+  return p || null;
+}
+function apiOf(s){ return resolveProvider(s); }
 function hasKey(s){ return !!apiOf(s).key; }
 
 function liveSessions(){
@@ -2940,7 +2979,7 @@ const FORK_SUM_MIN = 200, FORK_SUM_MAX = 400;
    模型名可配置（cfg.forkModel），默认跟复核通道同一档便宜 qwen；不动默认主模型串。
    失败/无 key 不抛给建会话流程：返回 ok:false 台账记录，注入层跳过即可。 */
 async function summarizeForFork(src, nid){
-  const model = String(S.cfg.forkModel || S.cfg.rrModel || "qwen3.5-flash");
+  const model = String(S.cfg.forkModel || S.cfg.rrModel || "");
   const key = String(S.cfg.key || "").trim();
   if(!key) throw new Error("FORK_NO_KEY");
   /* nid 给定时只压到该节点为止的链（以这条消息为分叉点）；不给则取当前活动路径。 */
@@ -4334,19 +4373,50 @@ window.__dirProbe = {
   get tree(){ return dirTree; }
 };
 
+/* 附件芯片三层兜底的取值层：名称归一化（null/undefined/空白都收成空串，不再渲染成 "null"） */
+function _attName(a){
+  const raw = (a == null || a.name == null) ? "" : String(a.name);
+  return raw.trim();
+}
+/* 图片数据是否可用：空串、裸 base64 前缀（data:image/...;base64,）都算不可用，避免破图占位 */
+function _attImageOk(a){
+  const d = String(a.data || "");
+  if(!d.trim()) return false;
+  if(/^data:image\/[^;]+;base64,\s*$/.test(d)) return false;
+  return true;
+}
+function _attPlaceholder(name, fallback){
+  const d = document.createElement("div"); d.className = "an att-ph";
+  d.textContent = name || fallback;
+  return d;
+}
 function renderAtts(){
   const box = $("atts");
   box.innerHTML = "";
   pending.forEach((a, i) => {
+    const name = _attName(a);
+    const text = String(a.text || "").trim();
+    /* 层 C：全空条目（无名且无内容/图）直接不渲染，不留无字白盒 */
+    if(a.kind === "image"){
+      if(!name && !String(a.data || "").trim()) return;
+    }else{
+      if(!name && !text) return;
+    }
     const el = document.createElement("div");
     el.className = "att";
     if(a.kind === "image"){
-      const im = document.createElement("img"); im.src = a.data; im.alt = "";
-      el.appendChild(im);
+      if(_attImageOk(a)){
+        const im = document.createElement("img"); im.src = a.data; im.alt = name || "图片";
+        im.onerror = () => { if(im.parentNode) im.parentNode.replaceChild(_attPlaceholder(name, "无图片预览"), im); };
+        el.appendChild(im);
+      }else{
+        el.appendChild(_attPlaceholder(name, "无图片预览"));
+      }
     }else{
       const n = document.createElement("div"); n.className = "an";
       const tag = a.cut ? "（前 " + (a.cutChars/10000) + " 万字）" : (a.oversize ? "（超 200KB）" : "");
-      n.textContent = a.name + tag; n.title = a.name + tag;
+      const label = name || ("未命名文本" + (text ? " · " + text.slice(0, 12) : ""));
+      n.textContent = label + tag; n.title = label + tag;
       el.appendChild(n);
     }
     const x = document.createElement("button");
@@ -4364,7 +4434,7 @@ async function summarizeAttachments(attList){
   if(texts.length < 2) return;
   const key = String(S.cfg.key || "").trim();
   if(!key){ markAttFallback(texts, "无 Key，未做摘要"); return; }
-  const model = String(S.cfg.forkModel || S.cfg.rrModel || "qwen3.5-flash");
+  const model = String(S.cfg.forkModel || S.cfg.rrModel || "");
   const base = String(S.cfg.base || "").replace(/\/+$/, "");
   const body = texts.map((a, i) => (i + 1) + ". 文件名：" + a.name + "\n" + String(a.text || "").slice(0, 8000)).join("\n\n");
   const SYS = "你在给聊天客户端整理一批随消息附上的文件。逐个文件压成一段不超过 120 字的摘要："
@@ -4794,6 +4864,15 @@ function tagRowEl(host, key, kind, title, payload){
   row.appendChild(bar);
   row.appendChild(pay);
   patchTagRow(row, tagStateOf(host, key, kind), payload);
+
+  /* 错误行默认展开载荷：服务端报错正文 / 追加的「不认这个模型名」必须首屏可见，
+     不用点一下才露出；展开态记到消息上，跨重建保持。 */
+  if(kind === "err" && row._pay){
+    pay.hidden = false;
+    pay.textContent = row._pay; pay._txt = row._pay;
+    const He = hostMsg(host);
+    if(He){ He._open = He._open || {}; He._open[key] = 1; }
+  }
 
   /* 跨帧保持：上一帧它是展开的，这一帧还展开 */
   const H0 = hostMsg(host);
@@ -5283,11 +5362,16 @@ function nodeOf(s, m, prev, isLast){
       ar.className = "att-row";
       m.att.forEach(a => {
         if(a.kind === "image"){
-          const im = document.createElement("img"); im.src = a.data; im.alt = "";
-          ar.appendChild(im);
+          if(_attImageOk(a)){
+            const im = document.createElement("img"); im.src = a.data; im.alt = _attName(a) || "图片";
+            im.onerror = () => { if(im.parentNode) im.parentNode.replaceChild(_attPlaceholder(_attName(a), "无图片预览"), im); };
+            ar.appendChild(im);
+          }else{
+            ar.appendChild(_attPlaceholder(_attName(a), "无图片预览"));
+          }
         }else{
           const fn = document.createElement("span"); fn.className = "fn";
-          fn.textContent = a.name;
+          fn.textContent = _attName(a) || "未命名文本";
           ar.appendChild(fn);
         }
       });
@@ -6041,6 +6125,211 @@ function ensureLines(){
   return S.cfg.lines;
 }
 
+/* ── 多线路容器（providers）─────────────────────────────────────
+   数据模型：{ id, label, base, key, model, headers? }；activePid 指向当前容器。
+   解析优先级：会话级 s.api > 当前 activePid 容器 > 旧全局单值（见 resolveProvider）。
+   容器只落本机，不上传、不进日志台账；列表只显掩码，完整值不出现。 */
+function provList(){ if(!Array.isArray(S.cfg.providers)) S.cfg.providers = []; return S.cfg.providers; }
+function provById(id){ return provList().find(p => p.id === id) || null; }
+function provHost(base){ const m = String(base || "").match(/^https?:\/\/([^\/]+)/); return m ? m[1] : String(base || ""); }
+function maskKey(k){ k = String(k || ""); if(!k) return "未填密钥"; if(k.length <= 7) return "sk-••••"; return k.slice(0, 3) + "••••" + k.slice(-4); }
+/* 错误正文脱敏：入可见区前抹掉整串 Key、sk- 串、Bearer 头、以及本容器 key 的前 6 位片段。
+   只作用于展示文本，不回写请求体。后 4 位片段过短、易与型号名等普通文本碰撞，
+   故不做后 4 位子串替换，避免把模型名误掩码。 */
+function scrubSecrets(text, apiKey){
+  let t = String(text == null ? "" : text);
+  t = t.replace(/Bearer\s+[A-Za-z0-9._\-]+/gi, "Bearer ••••");
+  t = t.replace(/sk-[A-Za-z0-9._\-]+/g, "sk-••••");
+  const k = String(apiKey || "").trim();
+  if(k){
+    t = t.split(k).join("••••");
+    if(k.length >= 6) t = t.split(k.slice(0, 6)).join("••••");
+  }
+  return t;
+}
+
+/* 拉取该容器的模型清单：GET {base}/models，8 秒超时，带本容器 Key。
+   失败（401/404/无该接口/非标准结构）不进报错态，交调用方给一句手填提示。 */
+async function fetchProviderModels(p){
+  const base = String(p.base || "").replace(/\/+$/, "");
+  if(!base) throw new Error("没有接口地址");
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 8000);
+  try{
+    const r = await fetch(base + "/models", {
+      headers: p.key ? { "Authorization": "Bearer " + p.key } : {},
+      signal: ctrl.signal
+    });
+    if(!r.ok) throw new Error("HTTP " + r.status);
+    let j; try{ j = await r.json(); }catch(_){ throw new Error("返回不是 JSON"); }
+    const arr = (j && (j.data || j.models)) || [];
+    const ids = arr.map(x => x && (x.id || x.name)).filter(Boolean);
+    return Array.from(new Set(ids));
+  }finally{ clearTimeout(timer); }
+}
+/* 成功一次才记进历史；失败不记。历史是记录，不是预设。 */
+function recordModelSuccess(s, model){
+  const m = String(model || "").trim(); if(!m) return;
+  let p = provById(S.cfg.activePid);
+  if(!p){
+    const a = (s && s.api) || {};
+    p = provList().find(x => x.base === a.base) || null;
+  }
+  if(!p) return;
+  if(!Array.isArray(p.history)) p.history = [];
+  if(p.history.indexOf(m) < 0) p.history.push(m);
+  if(Array.isArray(p.failedModels)){
+    const i = p.failedModels.indexOf(m); if(i >= 0) p.failedModels.splice(i, 1);
+  }
+  save(true);
+}
+/* 失败的型号只在候选行标「最近失败」，不删历史记录。 */
+function recordModelFailure(s, model){
+  const m = String(model || "").trim(); if(!m) return;
+  let p = provById(S.cfg.activePid);
+  if(!p){
+    const a = (s && s.api) || {};
+    p = provList().find(x => x.base === a.base) || null;
+  }
+  if(!p) return;
+  if(!Array.isArray(p.failedModels)) p.failedModels = [];
+  if(p.failedModels.indexOf(m) < 0) p.failedModels.push(m);
+  save(true);
+}
+/* 与另几条容器共享同一 Key 的条数（编辑时提示改 Key 不同步） */
+function sharedKeyCount(p){
+  if(!p || !p.key) return 0;
+  return provList().filter(x => x.id !== p.id && x.key === p.key).length;
+}
+
+function setActiveProvider(id){
+  if(!provById(id)) return;
+  S.cfg.activePid = id; save(true);
+}
+function deleteProvider(id){
+  const list = provList(); const i = list.findIndex(p => p.id === id); if(i < 0) return;
+  const wasActive = id === S.cfg.activePid;
+  list.splice(i, 1);
+  if(wasActive) S.cfg.activePid = list.length ? list[0].id : null;
+  save(true); sheetProviders();
+  showBanner(list.length ? ("已删除，已切到「" + (S.cfg.activePid ? (provById(S.cfg.activePid) || {}).label : "") + "」")
+                         : "已删空，当前未选择线路");
+}
+function provForm(id){
+  const p = id ? provById(id) : null;
+  let draftFetched = (p && p.fetchedModels) || [];
+  const sharedN = p ? sharedKeyCount(p) : 0;
+  const candidates = () => {
+    const hist = (p && p.history) || [];
+    return draftFetched.concat(hist.filter(h => draftFetched.indexOf(h) < 0));
+  };
+  const failed = (p && p.failedModels) || [];
+  const optionsHtml = () => candidates().map(m => '<option value="' + esc(m) + '">' + esc(m) + (failed.indexOf(m) >= 0 ? "（最近失败）" : "") + '</option>').join("");
+
+  openSheet('<p class="sheet-title">' + (p ? "编辑线路" : "新增线路") + '</p>'
+    + '<label class="field"><span>名称</span><input id="pvLabel" value="' + esc(p ? p.label : "") + '" placeholder="可空，自动命名「线路 N」"></label>'
+    + '<label class="field"><span>Base URL</span><input id="pvBase" value="' + esc(p ? p.base : "") + '" placeholder="https://.../v1" autocapitalize="off" spellcheck="false"></label>'
+    + '<label class="field"><span>API Key</span><input id="pvKey" type="text" value="' + esc(p ? p.key : "") + '" placeholder="密钥只留本机" autocomplete="off" autocapitalize="off" spellcheck="false"></label>'
+    + '<label class="field"><span>模型名</span><input id="pvModel" list="pvModelList" value="' + esc(p ? p.model : "") + '" placeholder="必填，不预填，可手填或取清单"></label>'
+    + '<datalist id="pvModelList">' + optionsHtml() + '</datalist>'
+    + '<div class="mcp-row" style="margin:6px 0"><button id="pvFetch">取模型清单</button><span class="sheet-sub" id="pvFetchState" style="margin:0"></span></div>'
+    + '<p class="sheet-sub" id="pvMismatch" style="margin:0 0 6px"></p>'
+    + (sharedN ? '<p class="sheet-sub" style="margin:0 0 6px">这条 Key 与另外 ' + sharedN + ' 条相同，改动只作用于本条。</p>' : "")
+    + '<div class="mcp-row"><button class="primary" id="pvOk">保存</button><button id="pvBack">返回</button></div>');
+  $("pvBack").onclick = sheetProviders;
+
+  const refreshMismatch = () => {
+    const base = $("pvBase").value.trim(), model = $("pvModel").value.trim();
+    const el = $("pvMismatch");
+    if(base && model && candidates().length && candidates().indexOf(model) < 0){
+      el.textContent = "型号不在该端点清单内，可能与 Base 不匹配；仍可保存，只是要自己负责。";
+    }else el.textContent = "";
+  };
+  $("pvBase").oninput = refreshMismatch;
+  $("pvModel").oninput = refreshMismatch;
+
+  $("pvFetch").onclick = async () => {
+    const probe = { base: $("pvBase").value.trim().replace(/\/+$/, ""), key: $("pvKey").value.trim() };
+    const st = $("pvFetchState");
+    if(!probe.base){ st.textContent = "先填 Base URL 再取清单"; return; }
+    st.textContent = "正在取清单…";
+    try{
+      const ids = await fetchProviderModels(probe);
+      draftFetched = ids;
+      if(p) p.fetchedModels = ids;
+      $("pvModelList").innerHTML = ids.map(m => '<option value="' + esc(m) + '">' + esc(m) + (failed.indexOf(m) >= 0 ? "（最近失败）" : "") + '</option>').join("");
+      st.textContent = ids.length ? ("取到 " + ids.length + " 个型号") : "这个端点没给清单，自己填模型名";
+      refreshMismatch();
+    }catch(e){
+      st.textContent = "这个端点没给清单，自己填模型名";
+    }
+  };
+
+  $("pvOk").onclick = () => {
+    const base = $("pvBase").value.trim().replace(/\/+$/, "");
+    const model = $("pvModel").value.trim();
+    const key = $("pvKey").value.trim();
+    const labelRaw = $("pvLabel").value.trim();
+    if(!base || !model){ showBanner("还差 Base URL / 模型名：两项都填好才能保存，不存半条"); return; }
+    const label = labelRaw || ("线路 " + (provList().length + 1));
+    if(p){
+      p.label = label; p.base = base; p.key = key; p.model = model;
+      p.fetchedModels = draftFetched;
+    }else{
+      provList().push({ id:"pv" + Date.now().toString(36), label, base, key, model, fetchedModels: draftFetched });
+    }
+    if(!S.cfg.activePid) S.cfg.activePid = p ? p.id : provList()[provList().length - 1].id;
+    save(true); sheetProviders();
+  };
+}
+function sheetProviders(){
+  const list = provList();
+  const rows = list.map((p, i) => {
+    const active = p.id === S.cfg.activePid;
+    const host = provHost(p.base);
+    return '<div class="lnrow" data-pid="' + esc(p.id) + '" style="display:flex;align-items:center;gap:10px;border-bottom:1px solid var(--line);padding:10px 0">'
+      + '<label style="display:flex;align-items:center;gap:6px;flex:1;min-width:0;cursor:pointer">'
+      + '<input type="radio" name="provActive" data-pact="' + esc(p.id) + '" ' + (active ? "checked" : "") + '>'
+      + '<span style="min-width:0;overflow:hidden">'
+      + '<span style="display:block;font-size:13.5px;' + (active ? "color:var(--ink);font-weight:600" : "") + '">' + esc(p.label || ("线路 " + (i + 1))) + '</span>'
+      + '<span class="sheet-sub" style="display:block;margin:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(host) + (p.model ? (" · " + esc(p.model)) : "")
+      + ' · <span data-pkey="' + esc(p.id) + '">' + maskKey(p.key) + '</span> <button data-pshow="' + esc(p.id) + '" style="padding:0;background:none;border:0;font-size:12px;color:var(--ink-3)">显示</button></span>'
+      + '</span></label>'
+      + '<span class="mcp-row" style="flex:none;gap:6px">'
+      + '<button data-pedit="' + esc(p.id) + '">编辑</button>'
+      + '<button data-pdel="' + esc(p.id) + '">删</button></span></div>';
+  }).join("") || '<p class="sheet-sub" style="margin:10px 0">还没有线路容器。点「新增一条」保存第一条。</p>';
+
+  openSheet('<p class="sheet-title">线路容器</p>'
+    + '<p class="sheet-sub">多家接口分开存，切换即用。Key 只留本机，列表只显掩码；容器不进日志与台账。</p>'
+    + '<div class="mcp-row" style="margin:8px 0"><button id="provAdd">新增一条</button><button id="provClose">关闭</button></div>'
+    + '<div style="max-height:50vh;overflow:auto">' + rows + '</div>');
+  $("provClose").onclick = closeSheet;
+  $("provAdd").onclick = () => provForm(null);
+
+  const bind = () => {
+    $("sheetIn").querySelectorAll("[data-pact]").forEach(r => {
+      r.onchange = () => { setActiveProvider(r.dataset.pact); sheetProviders(); };
+    });
+    $("sheetIn").querySelectorAll("[data-pedit]").forEach(b => {
+      b.onclick = () => provForm(b.dataset.pid);
+    });
+    $("sheetIn").querySelectorAll("[data-pdel]").forEach(b => {
+      b.onclick = () => deleteProvider(b.dataset.pid);
+    });
+    $("sheetIn").querySelectorAll("[data-pshow]").forEach(b => {
+      b.onclick = () => {
+        const p = provById(b.dataset.pshow); if(!p) return;
+        const keyEl = $("sheetIn").querySelector('[data-pkey="' + b.dataset.pshow + '"]');
+        const show = b.textContent === "显示";
+        if(keyEl) keyEl.textContent = show ? p.key : maskKey(p.key);
+        b.textContent = show ? "隐藏" : "显示";   /* 临时查看，不记忆状态 */
+      };
+    });
+  };
+  bind();
+}
+
 function lineAgo(ts){
   if(!ts) return "";
   const d = Date.now() - ts;
@@ -6287,7 +6576,9 @@ function apiSess(s, draft){
   $("saClear").onclick = () => { delete s.api; save(true); renderSess(); closeSheet(); showBanner("已改回跟随全局"); };
   $("saGo").onclick = () => {
     const k = $("saKey").value.trim(), mo = $("saModel").value.trim(), ba = $("saBase").value.trim();
+    /* 整条口径：地址与型号必须一起填；只填一半不存，整体回落当前容器，避免 A 家地址配 B 家型号。 */
     if(!k && !mo && !ba){ delete s.api; }
+    else if(!ba || !mo){ showBanner("本会话接口要填就地址和型号一起填；只填一半会整体跟随当前线路"); return; }
     else s.api = { key:k, model:mo, base:ba };
     /* 滑杆没拖过就保持原样；拖过的才写。两个都没有就把整块删掉，
        不留 {"t":null} 这种半截结构。 */
@@ -7237,31 +7528,39 @@ function rdFillConsole(body){
 function rdFillCfg(body){
   const _cs = cur();
   const _own = !!(_cs && _cs.api && (_cs.api.key || _cs.api.model || _cs.api.base));
+  /* 全局面板读写当前生效容器（activePid 优先），不再另存一套 legacy 单值造成第二真相；
+     没有容器时才回落读 legacy 单值。 */
+  const _ap = activeProvider();
+  const fBase = _ap ? _ap.base : (S.cfg.base || "");
+  const fKey  = _ap ? _ap.key  : (S.cfg.key  || "");
+  const fModel= _ap ? _ap.model: (S.cfg.model || "");
   body.innerHTML =
-    '<div class="mcp-row" style="margin:0 0 4px"><button id="rdCfgPreset">模型线路</button><span class="mcp-state" style="text-align:right">' + (_own ? "本会话走专属接口" : "全局共用这一套") + '</span></div>' +
+    '<div class="mcp-row" style="margin:0 0 4px"><button id="rdCfgPreset">模型线路</button><button id="rdCfgProviders">线路容器</button><span class="mcp-state" style="text-align:right">' + (_own ? "本会话走专属接口" : "全局共用这一套") + '</span></div>' +
     '<p class="sheet-sub" style="margin:0 0 12px">预设只填地址和模型名，Key 仍然自己填。要让某个对话单独走另一家：在会话上长按 →「本会话接口」。</p>' +
-    '<label class="field"><span>API Key</span><input id="rdCfgTok" type="text" value="' + esc(S.cfg.key) + '" placeholder="sk-..." autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" inputmode="text" data-lpignore="true" data-form-type="other" data-1p-ignore></label>' +
-    '<label class="field"><span>模型</span><input id="rdCfgModel" value="' + esc(S.cfg.model) + '" placeholder="qwen4-max"></label>' +
+    '<label class="field"><span>API Key</span><input id="rdCfgTok" type="text" value="' + esc(fKey) + '" placeholder="sk-..." autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" inputmode="text" data-lpignore="true" data-form-type="other" data-1p-ignore></label>' +
+    '<label class="field"><span>模型</span><input id="rdCfgModel" value="' + esc(fModel) + '" placeholder="模型名（必填，不预填）"></label>' +
     '<div class="sheet-act"><button class="primary" id="rdCfgOk">保存</button></div>' +
     subBlock("cfg-more", "更多设置",
       '<p class="sheet-sub">Key 只存在本机浏览器里，请求直达接口，不经过任何中转。</p>' +
-      '<label class="field"><span>接口地址</span><input id="rdCfgBase" value="' + esc(S.cfg.base) + '" placeholder="https://.../compatible-mode/v1"></label>' +
+      '<label class="field"><span>接口地址</span><input id="rdCfgBase" value="' + esc(fBase) + '" placeholder="https://.../compatible-mode/v1"></label>' +
       '<label class="swrow"><input type="checkbox" id="rdCfgMem" ' + ((S.cfg.mem !== false) ? "checked" : "") + '><span>允许它记住你 <i>它会把值得留的事写进本机，下次开场自动带上</i></span></label>' +
       '<label class="swrow"><input type="checkbox" id="rdCfgMemSem" ' + ((S.cfg.memSem !== false) ? "checked" : "") + '><span>记忆按意思找，不只看字面 <i>多一次 embedding 请求；条目向量存本机，之后只给新条目补算</i></span></label>' +
       '<label class="swrow"><input type="checkbox" id="rdCfgMemRR" ' + ((S.cfg.memRR !== false) ? "checked" : "") + '><span>再复核一遍 <i>拿当前这句 + 我上一轮的回复判断指代，多一次小请求；失败自动退回前两步</i></span></label>' +
       '<p class="sheet-sub">知识域按对话单独开：去某个对话右侧抽屉的「事实台账」里设，或让它在对话里自己开。这里没有总开关——一段开了，不会连带别的对话。</p>' +
       '<label class="swrow"><input type="checkbox" id="rdCfgLocModel" ' + (S.cfg.locModel ? "checked" : "") + '><span>允许用本机模型 <i>开启后不再每轮询问，装与启动由它自己完成；首次会申请通知权限</i></span></label>' +
       '<label class="swrow"><input type="checkbox" id="rdCfgJsBridge" ' + (S.cfg.jsBridge ? "checked" : "") + '><span>沙箱结果可落盘 <i>默认关。开后 run_js 的 return 值能直接存成本地文件/记事本，不经过模型复述；仍过同一道写入闸门</i></span></label>' +
+      '<label class="swrow"><input type="checkbox" id="rdCfgCache" ' + (S.cfg.cache ? "checked" : "") + '><span>前缀缓存（cache_control） <i>默认关。仅对识别出支持该字段的模型打上缓存断点；不开就一律不发该字段</i></span></label>' +
       '<label class="field"><span>向量模型</span><input id="rdCfgEmbModel" value="' + esc(S.cfg.embModel || "text-embedding-v4") + '" placeholder="text-embedding-v4"></label>' +
       '<label class="field"><span>向量维度</span><input id="rdCfgEmbDim" value="' + esc(String(S.cfg.embDim || 512)) + '" placeholder="512" inputmode="numeric"><i>v4 支持 64–2048。512 维官方 CMTEB 检索 73.33 分，1024 维 73.98 分，差 0.65 分</i></label>' +
-      '<label class="field"><span>复核模型</span><input id="rdCfgRRModel" value="' + esc(S.cfg.rrModel || "qwen3.5-flash") + '" placeholder="qwen3.5-flash"></label>' +
-      '<label class="field"><span>承接摘要模型</span><input id="rdCfgForkModel" value="' + esc(S.cfg.forkModel || "") + '" placeholder="随复核模型（qwen3.5-flash）"></label>' +
+      '<label class="field"><span>复核模型</span><input id="rdCfgRRModel" value="' + esc(S.cfg.rrModel || "") + '" placeholder="留空则跟随主模型"></label>' +
+      '<label class="field"><span>承接摘要模型</span><input id="rdCfgForkModel" value="' + esc(S.cfg.forkModel || "") + '" placeholder="留空则跟随复核模型"></label>' +
       '<label class="swrow"><input type="checkbox" id="rdCfgImgCheck" ' + (S.cfg.imgCheck ? "checked" : "") + '><span>出图后视觉自检 <i>默认关。开后每张图回送一次视觉模型，对照描述核对构图/主体/文字；不合格原样重画一次；判定记录不进对话历史</i></span></label>' +
-      '<label class="field"><span>视觉判定模型</span><input id="rdCfgVlModel" value="' + esc(S.cfg.vlModel || "qwen3-vl-plus") + '" placeholder="qwen3-vl-plus（省钱备选 qwen3-vl-flash）"></label>' +
+      '<label class="field"><span>视觉判定模型</span><input id="rdCfgVlModel" value="' + esc(S.cfg.vlModel || "") + '" placeholder="留空则跟随主模型"></label>' +
       '<p class="sheet-sub" id="rdMemVecState"></p>' +
       '<div class="mcp-row"><button id="rdMemOpen">看看记住了什么</button><span id="rdMemCount" class="mcp-state">' + memAll().length + ' 条 · 桥 ' + (S.bridge || []).length + ' 条</span></div>');
   $("rdMemOpen").onclick = () => sheetMem();
   $("rdCfgPreset").onclick = () => sheetLines({ kind:"global" });
+  $("rdCfgProviders").onclick = () => sheetProviders();
   {
     const vc = memVecAll();
     const n = Object.keys(vc).length;
@@ -7270,20 +7569,26 @@ function rdFillCfg(body){
       + (S._embNote ? "（" + S._embNote + "）" : "");
   }
   $("rdCfgOk").onclick = () => {
-    S.cfg.base = $("rdCfgBase").value.trim().replace(/\/+$/,"") || "https://dashscope.aliyuncs.com/compatible-mode/v1";
-    S.cfg.key = $("rdCfgTok").value.trim();
-    S.cfg.model = $("rdCfgModel").value.trim() || "qwen4-max";
+    const base = $("rdCfgBase").value.trim().replace(/\/+$/,"");
+    const key  = $("rdCfgTok").value.trim();
+    const model= $("rdCfgModel").value.trim();
+    /* 与容器表单同口径：base / model 缺一不存，不静默落半条。Key 允许空（无 Key 端点）。 */
+    if(!base || !model){ showBanner("还差 Base URL / 模型名：两项都填好才能保存，不存半条"); return; }
+    const ap = activeProvider();
+    if(ap){ ap.base = base; ap.key = key; ap.model = model; }
+    else { S.cfg.base = base; S.cfg.key = key; S.cfg.model = model; }
     S.cfg.mem = !!$("rdCfgMem").checked;
     S.cfg.memSem = !!$("rdCfgMemSem").checked;
     S.cfg.memRR = !!$("rdCfgMemRR").checked;
     S.cfg.locModel = !!$("rdCfgLocModel").checked;
     S.cfg.jsBridge = !!$("rdCfgJsBridge").checked;
+    S.cfg.cache = !!$("rdCfgCache").checked;
     S.cfg.embModel = $("rdCfgEmbModel").value.trim() || "text-embedding-v4";
     S.cfg.embDim = Math.max(64, Math.min(2048, parseInt($("rdCfgEmbDim").value, 10) || 512));
-    S.cfg.rrModel = $("rdCfgRRModel").value.trim() || "qwen3.5-flash";
+    S.cfg.rrModel = $("rdCfgRRModel").value.trim();
     S.cfg.forkModel = $("rdCfgForkModel").value.trim();
     S.cfg.imgCheck = !!$("rdCfgImgCheck").checked;
-    S.cfg.vlModel = $("rdCfgVlModel").value.trim() || "qwen3-vl-plus";
+    S.cfg.vlModel = $("rdCfgVlModel").value.trim();
     S._rrModelFix = ""; S._embDead = 0; S._rrCache = {}; S._embNative = 0;   // 换过模型/地址就重试一次
     save(true); syncSend(); setHint();
     showBanner("设置已保存");
@@ -8365,13 +8670,17 @@ function syncSend(){
     btn.disabled = false;
     btn.setAttribute("aria-label", hasOut ? "停止" : "取消这次请求");
   }else{
-    btn.disabled = (!hasText && !pending.length) || !(c ? hasKey(c) : S.cfg.key);
-    btn.setAttribute("aria-label", "发送");
+    const _a = apiOf(c);
+    const readyModel = !!(String(_a.model || "").trim() && String(_a.base || "").trim());
+    btn.disabled = (!hasText && !pending.length) || !(c ? hasKey(c) : S.cfg.key) || !readyModel;
+    btn.setAttribute("aria-label", readyModel ? "发送" : "还没填模型名，点这里取清单");
   }
 }
 function setHint(){
   const s = cur();
   const _a = apiOf(s);
+  if(!String(_a.model || "").trim()){ $("hint").innerHTML = "还没填模型名，点这里取清单"; return; }
+  if(!String(_a.base || "").trim()){ $("hint").innerHTML = "还没填接口地址"; return; }
   if(!_a.key){ $("hint").innerHTML = "还没填 <b>API Key</b>"; return; }
   if(s && s.carry){ $("hint").textContent = "承接 " + s.carry.count + " 条 · " + _a.model; return; }
   $("hint").textContent = (s && s.system ? "本轮已设定开场指令 · " : "") + _a.model;
@@ -8392,6 +8701,17 @@ async function send(){
     }
   }
   if(!hasKey(s)){ sheetCfg(); return; }
+  /* 发送前拦截：模型名 / 接口地址留空时，不构造请求、不发 fetch，请求计数保持 0。
+     这里在落用户节点之前拦，避免留下一条空壳助手消息。 */
+  const _apiPre = apiOf(s);
+  if(!String(_apiPre.model || "").trim()){
+    showBanner("还没填模型名：模型名留空，未发出请求。请在接口设置填上模型名。");
+    sheetCfg(); return;
+  }
+  if(!String(_apiPre.base || "").trim()){
+    showBanner("还没填接口地址：Base URL 留空，未发出请求。请在接口设置填上接口地址。");
+    sheetCfg(); return;
+  }
   /* v22: 带出到点排队的待发提醒；发完即删，不重复触发、不重复烧额度。 */
   const _box = taskOutbox();
   let text = $("input").value.trim();
@@ -8703,7 +9023,7 @@ function blobToDataURL(blob){
 async function checkImageOnce(img, prompt){
   const key = String(S.cfg.key || "").trim();
   if(!key) return { pass:true, degraded:"no-key" };
-  const model = String(S.cfg.vlModel || "qwen3-vl-plus");
+  const model = String(S.cfg.vlModel || "");
   const base = String(S.cfg.base || "").replace(/\/+$/, "");
   let imgUrl = String(img.url || "");
   if(!/^https?:/i.test(imgUrl)){
@@ -9358,8 +9678,20 @@ async function callOnce(msgs, nid, s){
     headers:{ "Content-Type":"application/json", "Authorization":"Bearer " + _api.key },
     body: _bs, signal: ctl.signal
   });
-  if(!r.ok){ const t = await r.text().catch(()=>""); throw new Error("HTTP " + r.status + " " + t.slice(0,180)); }
+  if(!r.ok){
+    const t = await r.text().catch(()=>"");
+    const safe = scrubSecrets(t, _api.key).slice(0, 300);
+    const err = new Error("HTTP " + r.status + " " + safe);
+    err.errKind = "server"; throw err;
+  }
   _connected = true; _t.t1 = Date.now();
+  /* 非 SSE 判定：200 但回的是 JSON/HTML 等非流式内容，不能当流读到空壳。
+     按 Content-Type 先拦一道；类型缺失时再由流结束零 delta 兜底（见下方）。 */
+  const ctype = String(r.headers.get("content-type") || "");
+  if(ctype && ctype.indexOf("text/event-stream") < 0){
+    const err = new Error("接口返回的不是流式内容（Content-Type: " + ctype + "），可能是网关报错页或普通 JSON");
+    err.errKind = "parse"; throw err;
+  }
   const reader = r.body.getReader();
   /* ── 流式节流 ──
      模型一秒能吐几十个 delta。原来每个 delta 都直接写一次 DOM，两个后果：
@@ -9500,13 +9832,22 @@ const CTX_RULES = [
   { match:"qwen-long",   window:1000000, out:32768 },
   { match:"qwen3-max",   window:262144,  out:65536 }
 ];
+/* 模型名归一化：只用于规则匹配（窗口 / 输出上限 / 缓存白名单），发给服务端的永远是原串。
+   小写 + 去日期后缀（-2026-01-01）+ 去 -preview/-latest/-beta/-rc 尾巴，
+   避免带日期的同型号被漏判成未知而回落 1M 窗口 / 8192 输出。 */
+function normModel(model){
+  let m = String(model || "").toLowerCase().trim();
+  m = m.replace(/-\d{4}-\d{2}-\d{2}$/, "");
+  m = m.replace(/-(preview|latest|beta|rc\d*)$/, "");
+  return m;
+}
 function ctxWindow(model){
-  const m = String(model || "").toLowerCase();
+  const m = normModel(model);
   for(const r of CTX_RULES){ if(m.indexOf(r.match) >= 0) return r.window; }
   return 1000000;
 }
 function modelMaxOut(model){
-  const m = String(model || "").toLowerCase();
+  const m = normModel(model);
   for(const r of CTX_RULES){ if(m.indexOf(r.match) >= 0) return r.out; }
   return 8192;
 }
@@ -9818,7 +10159,7 @@ async function rerankRecall(scan, prev, cands){
   const ck = String(scan).slice(0, 200) + "|" + memAll().length + "|" + cands.length;
   S._rrCache = S._rrCache || {};
   if(S._rrCache[ck]) return S._rrCache[ck];
-  const model = String(S._rrModelFix || S.cfg.rrModel || "qwen3.5-flash");
+  const model = String(S._rrModelFix || S.cfg.rrModel || "");
   const rows = cands.map((c, i) => (i + 1) + ". " + clipT(c.x.text, 72)).join("\n");
   const SYS = "你给一个聊天客户端做记忆召回的最后一道筛。输入是若干条候选记忆、用户当前这句话、我上一轮说过的话。\n"
     + "只判断哪几条记忆对回答这一句真有用。重点看三种：\n"
@@ -10410,8 +10751,12 @@ const HINT_TEXT = "（这一轮要有值得留的说法，顺手调一次 turn_t
    命中证据：usage.prompt_tokens_details.cached_tokens（流式看最后一个 chunk）。
    幽灵字段一律不加：enable_cache_control / x-dashscope-session-cache / prompt_cache_options。 */
 const CACHE_MODELS = new Set(["qwen3.8-max", "qwen4-max", "qwen3.8-flash", "qwen-plus", "qwen-flash", "glm-5.1"]);
-function cacheSupported(model){ return CACHE_MODELS.has(String(model || "").toLowerCase()); }
+function cacheSupported(model){ return CACHE_MODELS.has(normModel(model)); }
 function applyCacheControl(msgs, model){
+  /* 默认不发：只有设置里显式打开前缀缓存开关，且模型在支持名单内，才打 cache_control。
+     模型名空 / 未选容器时直接不生效。 */
+  if(!S.cfg.cache) return msgs;
+  if(!String(model || "").trim()) return msgs;
   if(!cacheSupported(model)) return msgs;
   /* 只放一个断点：从尾部往前，取第一条 content 非空、且不带 tool_calls 的消息；
      全带 tool_calls 时退到第一条有文本的 system。 */
@@ -10756,6 +11101,7 @@ async function generate(parentId){
         if(partOn(s, "stamp")) msgs.push({ role:"system", content: STAMP_TOOL, _stamp:true });
       }
       const res = await callOnce(msgs, nid, s);
+      recordModelSuccess(s, apiOf(s).model);
       if(res.finish === "length") s.nodes[nid].truncated = true;
       if(!res.toolCalls.length){
         const tr = s.nodes[nid].trace || [];
@@ -10826,21 +11172,39 @@ async function generate(parentId){
       else s.nodes[nid].blank = true;
     }
   }catch(e){
-    /* 连接层失败（点停止、断网、页面被系统回收）跟服务端真报错不是一回事：
-       前者是"这轮没写完"，后者是"这轮根本没开始"。混成一句"请求失败"，
-       用户就既不知道断在哪，也分不清要不要重发。 */
+    /* 分型：① 用户主动掐断（AbortError）→ 已中断；② 服务端返回错误状态码（HTTP xxx）；
+       ③ 非 SSE / 解析失败；④ 网络层失败（断网、地址不可达、明文被拦）。
+       ④ 不再混成「已中断」——它是这轮没开始，不是被停掉，必须在气泡里可见。 */
     const msg = String((e && e.message) || e);
-    const netish = (e && e.name === "AbortError") || /Failed to fetch|network error|NetworkError|Load failed/i.test(msg);
-    if(netish){
+    const kind = (e && e.errKind) || "";
+    const safeMsg = scrubSecrets(msg, apiOf(s).key);
+    const isAbort = (e && e.name === "AbortError");
+    const netRe = /Failed to fetch|network error|NetworkError|Load failed|ERR_CONNECTION|ERR_NETWORK|ERR_NAME_NOT_RESOLVED|ERR_ADDRESS|连接被拒|网络不可达|不可达/i;
+    if(isAbort){
       s.nodes[nid].interrupted = true;
+      s.nodes[nid].errKind = "abort";
+    }else if(kind === "server" || /^HTTP\s*\d/.test(msg)){
+      s.nodes[nid].errKind = "server";
+      const modelReject = /model.{0,20}(not found|no such|invalid|not exist|unknown)|unknown model|模型不存在|模型名不存在|模型名/i.test(msg);
+      const extra = modelReject ? "\n服务端不认这个模型名：核对型号拼写，或从线路容器的清单里选一个。" : "";
+      s.nodes[nid].error = "服务端拒绝：" + safeMsg + extra;
+    }else if(kind === "parse"){
+      s.nodes[nid].errKind = "parse";
+      s.nodes[nid].error = "返回内容解析失败：" + safeMsg;
+    }else if(netRe.test(msg)){
+      s.nodes[nid].errKind = "network";
+      s.nodes[nid].error = "网络连接失败：连不上接口（网络不可达 / 地址不可达 / 明文 http 被系统拦截）。\n" + safeMsg;
     }else if(/context length|too long|exceed|131072|input length|token.{0,12}limit|maximum context/i.test(msg)){
-      /* 内容超长这一类和"出错"不是一回事：它不是坏了，是装不下。
-         以前是自动折叠悄悄绕过去（用户看不见自己被折叠了），现在让它撞上来，
-         但必须把接口那句英文翻成"怎么办"，否则用户只会觉得程序坏了。 */
+      /* 内容超长这一类和"出错"不是一回事：它不是坏了，是装不下。 */
+      s.nodes[nid].errKind = "toolong";
       s.nodes[nid].error = "这次内容太长，模型收不下（它有硬上限，不是嫌你话多）。\n"
         + "可以任选一种：删掉几个附件重发 / 把长文件分两段问 / 开个新会话接着聊。";
     }else{
-      s.nodes[nid].error = "请求失败：" + msg;
+      s.nodes[nid].errKind = "unknown";
+      s.nodes[nid].error = "请求失败：" + safeMsg;
+    }
+    if(!isAbort && s.nodes[nid].errKind !== "toolong"){
+      try{ recordModelFailure(s, apiOf(s).model); }catch(_){}
     }
   }finally{
     if(s.nodes[nid]) s.nodes[nid].live = false;
