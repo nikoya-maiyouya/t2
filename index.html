@@ -290,6 +290,7 @@ body{background:var(--bg);color:var(--ink);font-family:var(--sans);font-size:16.
 .pick-panel .pp-row input[type=checkbox]{flex:none;width:17px;height:17px}
 .pick-panel .pp-nm{flex:1;min-width:0;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pick-panel .pp-meta{font-size:11px;color:var(--ink-4);flex:none;font-variant-numeric:tabular-nums}
+.pick-panel .pp-type{flex:none;font-size:11px;color:var(--ink-4);max-width:76px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pick-panel .pp-row.off{opacity:.45}
 .pick-panel .pp-act{display:flex;gap:8px;margin-top:9px}
 .pick-panel .pp-act button{flex:1;padding:9px;border-radius:var(--r-s);border:1px solid var(--line);background:var(--bg);font-size:13.5px;font-family:var(--sans);cursor:pointer}
@@ -3896,6 +3897,15 @@ function attSensitive(name){
   const n = String(name || "");
   return /^\.env(\.|$)/i.test(n) || /\.key$/i.test(n) || /\.pem$/i.test(n) || /^id_rsa/i.test(n);
 }
+/* 清单类型列：MIME 为准；MIME 为空回落扩展名；都取不到显「未知类型」。不引入新依赖。 */
+function attTypeName(name, mime){
+  const m = String(mime || "").trim();
+  if(m) return m;
+  const n = String(name || "");
+  const dot = n.lastIndexOf(".");
+  if(dot >= 0 && dot < n.length - 1) return n.slice(dot + 1).toLowerCase();
+  return "未知类型";
+}
 
 function shrinkImage(file){
   return new Promise((res, rej) => {
@@ -4056,9 +4066,11 @@ function renderPickPanel(){
     cb.type = "checkbox"; cb.checked = p.checked; cb.disabled = p.dup;
     cb.onchange = () => { p.checked = cb.checked; };
     const nm = document.createElement("span"); nm.className = "pp-nm"; nm.textContent = p.name; nm.title = p.name;
+    const tp = document.createElement("span"); tp.className = "pp-type";
+    tp.textContent = attTypeName(p.name, p.type); tp.title = tp.textContent;
     const meta = document.createElement("span"); meta.className = "pp-meta";
     meta.textContent = (p.dup ? "已挂上 · " : "") + fmt(p.size);
-    row.appendChild(cb); row.appendChild(nm); row.appendChild(meta);
+    row.appendChild(cb); row.appendChild(nm); row.appendChild(tp); row.appendChild(meta);
     box.appendChild(row);
   });
   const act = document.createElement("div"); act.className = "pp-act";
