@@ -6104,7 +6104,7 @@ function renameSess(s){
 const LINE_SEED = [
   { name:"阿里云百炼", base:"https://dashscope.aliyuncs.com/compatible-mode/v1",
     note:"要专属域名就用 https://{你的业务空间}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1，那串 ID 在控制台业务空间详情里",
-    models:["qwen4-max","qwen3.8-max","qwen3.8-flash","qwen-plus","qwen-flash","qwen-long"] },
+    models:["qwen3.8-max","qwen3.8-flash","qwen-plus","qwen-flash","qwen-long"] },
   { name:"DeepSeek", base:"https://api.deepseek.com",
     note:"", models:["deepseek-flash","deepseek-v4-pro"] },
   { name:"智谱", base:"https://open.bigmodel.cn/api/paas/v4", note:"", models:[] },
@@ -6504,7 +6504,7 @@ function lineForm(scope){
   openSheet('<p class="sheet-title">新建线路</p>' +
     '<label class="field"><span>名称</span><input id="lnName" placeholder="自己认得出就行"></label>' +
     '<label class="field"><span>接口地址</span><input id="lnBase" placeholder="https://.../v1" autocapitalize="off" spellcheck="false"></label>' +
-    '<label class="field"><span>型号</span><i>可以先空着，之后拉取或手填</i><input id="lnModel" placeholder="例如 qwen4-max"></label>' +
+    '<label class="field"><span>型号</span><i>可以先空着，之后拉取或手填</i><input id="lnModel" placeholder="填服务商文档里的模型名"></label>' +
     '<p class="sheet-sub">任何 OpenAI 兼容端点都行。百炼若用业务空间专属域名，把 {你的业务空间} 换成你自己那串，别照抄别人的。</p>' +
     '<div class="mcp-row"><button id="lnOk">存下</button><button id="lnBack">返回</button></div>');
   $("lnBack").onclick = () => sheetLines(scope);
