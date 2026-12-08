@@ -4224,7 +4224,7 @@ function renderDirPanel(state){
   const count = dirCheckedFiles().length;
   const act = document.createElement("div"); act.className="pp-act";
   const ok = document.createElement("button"); ok.type="button"; ok.className="pp-ok";
-  ok.textContent = "加入 " + count + " 个附件";
+  ok.textContent = "已选 " + count + " 个文件（加入 " + count + " 个附件）";
   ok.onclick = dirConfirm;
   const cancel = document.createElement("button"); cancel.type="button"; cancel.textContent="取消";
   cancel.onclick = () => { dirReset(); renderDirPanel(null); };
