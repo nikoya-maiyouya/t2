@@ -666,12 +666,16 @@ input::-moz-selection,textarea::-moz-selection{background:transparent;color:inhe
       <div class="dock">
         <div class="atts" id="atts"></div>
         <div id="pickPanel" class="pick-panel" hidden></div>
+        <div id="dirPanel" class="pick-panel" hidden></div>
         <div class="composer">
           <button id="add" aria-label="加附件">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
           </button>
           <button id="addMulti" aria-label="从文件夹挑文件（跨目录多选）" title="从文件夹挑文件（跨目录多选；不是整目录遍历，目录树选择是二期）">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+          </button>
+          <button id="addDir" aria-label="整目录选择（SAF 树）" title="整目录选择：勾目录＝递归加入其内可读文件（仅原生桥可用，Web 端隐藏）" hidden>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M7 12h10M7 16h7"/></svg>
           </button>
           <textarea id="input" rows="1" placeholder="说点什么" enterkeyhint="enter"></textarea>
           <button id="send" aria-label="发送" disabled>
@@ -2935,11 +2939,13 @@ const FORK_SUM_MIN = 200, FORK_SUM_MAX = 400;
 /* 分叉时把原会话压成 200–400 字摘要（关键结论 + 当前进度 + 未决项）。
    模型名可配置（cfg.forkModel），默认跟复核通道同一档便宜 qwen；不动默认主模型串。
    失败/无 key 不抛给建会话流程：返回 ok:false 台账记录，注入层跳过即可。 */
-async function summarizeForFork(src){
+async function summarizeForFork(src, nid){
   const model = String(S.cfg.forkModel || S.cfg.rrModel || "qwen3.5-flash");
   const key = String(S.cfg.key || "").trim();
   if(!key) throw new Error("FORK_NO_KEY");
-  const hist = expandChain(pathOf(src)).map(m =>
+  /* nid 给定时只压到该节点为止的链（以这条消息为分叉点）；不给则取当前活动路径。 */
+  const baseChain = nid ? chainTo(src, nid) : pathOf(src);
+  const hist = expandChain(baseChain).map(m =>
     m.role + ": " + (typeof m.content === "string" ? m.content : "")).join("\n").slice(-12000);
   const SYS = "你在为一段对话的承接新对话写开场摘要。只依据给出的历史，压成 "
     + FORK_SUM_MIN + "–" + FORK_SUM_MAX + " 字，分三段：关键结论、当前进度、未决项。"
@@ -2997,6 +3003,26 @@ function forkSession(srcId){
     console.warn("[t2] fork 摘要压缩失败，未注入新会话：", e);
     save(true);
   });
+  return s;
+}
+
+/* G：以指定消息节点为分叉点建会话。摘要文本来自前端可编辑预览、确认后回传（用户可改）；
+   摘要失败 / 留空都不阻塞建会话：空文本不落 ok 摘要，assembleMsgs 注入层自然跳过。
+   只读取父会话链（chainTo/pathOf），不写父会话任何节点——父会话保持只读回溯。 */
+function createForkFromNode(src, nid, editedText, meta){
+  const s = newSession("");
+  s.forkFrom = { sid:src.id, nid:nid || null, at:now() };
+  const text = String(editedText == null ? "" : editedText).trim();
+  if(text){
+    s.forkSummary = { ok:true, text, chars:text.length,
+      short:text.length < FORK_SUM_MIN, clamped:false,
+      model:(meta && meta.model) || "", retried:false, at:now() };
+  }else{
+    /* 摘要不可用 / 用户清空：记失败台账口径，注入层跳过，不另开注入点。 */
+    s.forkSummary = { ok:false, error:(meta && meta.error) || "FORK_EMPTY_PREVIEW", at:now() };
+    console.warn("[t2] 分叉摘要为空，新会话不注入承接摘要：", s.forkSummary.error);
+  }
+  S.sessions.unshift(s); S.currentId = s.id; save(true);
   return s;
 }
 function countNodes(s){ return Object.keys(s.nodes).length; }
@@ -4090,6 +4116,223 @@ async function confirmPick(){
   pickList = []; renderPickPanel();
   if(chosen.length) await takePicked(chosen);
 }
+
+/* ── H：整目录树选择（二期 SAF）──────────────────────────────────────
+   路线核实：兼容 Cap 5 的 @capawesome/capacitor-file-picker@5.3.0 仅 pickFiles，
+   无 pickDirectory / SAF 树选择；新版 6/7/8 需 Cap 6/7/8，本批不升级核心。故走原生
+   ACTION_OPEN_DOCUMENT_TREE 桥（window.T2Dir）。Web 端无桥，入口按「桥方法是否存在」
+   隐藏（不靠 UA 猜）。阈值口径完全复用 pick 通道：processFiles(files,"pick") 与
+   FILE_MAX_BYTES / FILE_MAX_CHARS，不另立门控。 */
+function dirBridge(){
+  return (window.T2Dir && typeof T2Dir.pickTree === "function"
+          && typeof T2Dir.listChildren === "function"
+          && typeof T2Dir.readToCache === "function") ? T2Dir : null;
+}
+
+let dirTree = null; // { rootUri, nodes:{ uri:node } }
+
+function dirReset(){ dirTree = null; }
+
+function dirNodeFromRaw(parentUri, raw){
+  const name = String((raw && raw.name) || "");
+  return {
+    uri: String((raw && raw.uri) || ""), parent: parentUri, name,
+    isDir: !!(raw && raw.isDir), size: Number((raw && raw.size) || 0),
+    mtime: Number((raw && raw.mtime) || 0), children: [],
+    expanded:false, checked:false, sensitive: attSensitive(name), loaded:false
+  };
+}
+
+/* 递归收集目录下所有可读文件 uri（敏感名不计入）。 */
+function dirFilesOf(node){
+  if(!node) return [];
+  if(!node.isDir) return node.sensitive ? [] : [node.uri];
+  const out = [];
+  (node.children || []).forEach(cu => {
+    const c = dirTree && dirTree.nodes[cu];
+    if(c) out.push.apply(out, dirFilesOf(c));
+  });
+  return out;
+}
+
+/* 勾目录＝递归勾其下所有可读文件；返回被勾/取消的文件数。 */
+function dirSetDirChecked(node, on){
+  let n = 0;
+  const walk = nd => {
+    if(nd.isDir){ (nd.children||[]).forEach(cu=>{const c=dirTree.nodes[cu]; if(c) walk(c);}); }
+    else if(!nd.sensitive){ nd.checked = on; n++; }
+  };
+  walk(node);
+  return n;
+}
+
+function dirCheckedFiles(){
+  if(!dirTree) return [];
+  return Object.values(dirTree.nodes).filter(x => !x.isDir && !x.sensitive && x.checked).map(x=>x.uri);
+}
+function dirSkippedSensitive(){
+  if(!dirTree) return [];
+  return Object.values(dirTree.nodes).filter(x => x.sensitive).map(x=>x.name);
+}
+
+async function dirLoadChildren(node){
+  const bridge = dirBridge(); if(!bridge) throw new Error("NO_BRIDGE");
+  const raw = JSON.parse(bridge.listChildren(node.uri));
+  if(!raw.ok) throw new Error(raw.err || "listChildren");
+  node.children = [];
+  (raw.items || []).forEach(it => {
+    const c = dirNodeFromRaw(node.uri, it);
+    dirTree.nodes[c.uri] = c; node.children.push(c.uri);
+  });
+  node.loaded = true;
+}
+
+function dirFmt(n){ return n >= 1048576 ? (n/1048576).toFixed(1)+"MB" : Math.max(1, Math.round(n/1024))+"KB"; }
+
+function renderDirPanel(state){
+  const box = $("dirPanel"); if(!box) return;
+  box.innerHTML = "";
+  if(!state){ box.hidden = true; return; }
+  box.hidden = false;
+  if(state.loading){
+    const t = document.createElement("div"); t.className="pp-title";
+    t.textContent = "正在选择文件夹…"; box.appendChild(t); return;
+  }
+  if(state.error){
+    const t = document.createElement("div"); t.className="pp-title";
+    t.textContent = state.error; box.appendChild(t);
+    const act = document.createElement("div"); act.className="pp-act";
+    const cancel = document.createElement("button"); cancel.className="pp-ok"; cancel.textContent="关闭";
+    cancel.onclick = () => { dirReset(); renderDirPanel(null); };
+    act.appendChild(cancel); box.appendChild(act); return;
+  }
+  const title = document.createElement("div"); title.className="pp-title";
+  title.textContent = "整目录选择：勾目录＝递归加入其内可读文件（阈值与「从文件夹挑文件」一致）";
+  box.appendChild(title);
+  const skipped = dirSkippedSensitive();
+  if(skipped.length){
+    const sk = document.createElement("div");
+    sk.style.cssText="display:block;margin:2px 0 6px;color:var(--ink-3);font-size:12px";
+    sk.textContent = "已跳过 " + skipped.length + " 个敏感配置文件：" + skipped.join("、");
+    box.appendChild(sk);
+  }
+  const list = document.createElement("div");
+  const root = dirTree.nodes[dirTree.rootUri];
+  (root ? root.children : []).forEach(cu => list.appendChild(dirRowTree(dirTree.nodes[cu], 1)));
+  box.appendChild(list);
+
+  const count = dirCheckedFiles().length;
+  const act = document.createElement("div"); act.className="pp-act";
+  const ok = document.createElement("button"); ok.type="button"; ok.className="pp-ok";
+  ok.textContent = "加入 " + count + " 个附件";
+  ok.onclick = dirConfirm;
+  const cancel = document.createElement("button"); cancel.type="button"; cancel.textContent="取消";
+  cancel.onclick = () => { dirReset(); renderDirPanel(null); };
+  act.appendChild(ok); act.appendChild(cancel); box.appendChild(act);
+}
+
+function dirRowTree(node, depth){
+  const frag = document.createDocumentFragment();
+  frag.appendChild(dirRow(node, depth));
+  if(node.isDir && node.expanded){
+    (node.children || []).forEach(cu => frag.appendChild(dirRowTree(dirTree.nodes[cu], depth + 1)));
+  }
+  return frag;
+}
+
+function dirRow(node, depth){
+  const row = document.createElement("label");
+  row.className = "pp-row" + (node.sensitive ? " off" : "");
+  row.style.paddingLeft = (8 + (depth-1)*16) + "px";
+  if(node.isDir){
+    const caret = document.createElement("span");
+    caret.style.cssText="flex:none;width:14px;color:var(--ink-3);font-size:11px";
+    caret.textContent = node.expanded ? "▼" : "▶";
+    caret.onclick = async (ev) => {
+      ev.preventDefault();
+      if(!node.expanded){
+        if(!node.loaded){ try{ await dirLoadChildren(node); }catch(e){ showBanner("目录读不了："+(e.message||e)); return; } }
+        node.expanded = true;
+      }else{ node.expanded = false; }
+      renderDirPanel({});
+    };
+    row.appendChild(caret);
+  }else{
+    const sp = document.createElement("span"); sp.style.flex="none"; sp.style.width="14px";
+    row.appendChild(sp);
+  }
+  const cb = document.createElement("input"); cb.type="checkbox";
+  if(node.sensitive){ cb.disabled = true; cb.checked = false; }
+  else{
+    cb.checked = node.checked;
+    cb.onchange = () => {
+      if(node.isDir){ dirSetDirChecked(node, cb.checked); }
+      else{ node.checked = cb.checked; }
+      renderDirPanel({});
+    };
+  }
+  row.appendChild(cb);
+  const nm = document.createElement("span"); nm.className="pp-nm"; nm.textContent = node.name; nm.title=node.name;
+  row.appendChild(nm);
+  if(node.sensitive){
+    const tag = document.createElement("span"); tag.className="pp-type"; tag.textContent="该文件已跳过";
+    row.appendChild(tag);
+  }else if(node.isDir){
+    const tp = document.createElement("span"); tp.className="pp-type"; tp.textContent="文件夹"; row.appendChild(tp);
+  }else{
+    const tp = document.createElement("span"); tp.className="pp-type";
+    tp.textContent = attTypeName(node.name, ""); row.appendChild(tp);
+    const meta = document.createElement("span"); meta.className="pp-meta"; meta.textContent=dirFmt(node.size); row.appendChild(meta);
+  }
+  return row;
+}
+
+async function openDirTree(){
+  const bridge = dirBridge();
+  if(!bridge){ showBanner("当前环境不支持整目录选择"); return; }
+  dirReset();
+  renderDirPanel({ loading:true });
+  bridge.pickTree();
+}
+
+window.onT2DirPick = async function(id, uri, err){
+  if(!uri){ renderDirPanel({ error:"未选择目录（或选择被取消）" }); return; }
+  try{
+    const root = dirNodeFromRaw(null, { uri, name:"目录", isDir:true, size:0, mtime:0 });
+    dirTree = { rootUri:uri, nodes:{ [uri]: root } };
+    await dirLoadChildren(root);
+    renderDirPanel({});
+  }catch(e){
+    renderDirPanel({ error:"目录读取失败：" + (e.message||e) });
+  }
+};
+
+async function dirConfirm(){
+  const bridge = dirBridge(); if(!bridge) return;
+  const uris = dirCheckedFiles();
+  if(!uris.length){ showBanner("还没勾选文件"); return; }
+  const files = [];
+  for(const uri of uris){
+    let r;
+    try{ r = JSON.parse(bridge.readToCache(uri)); }
+    catch(e){ showBanner("读不了该文件："+(e.message||e)); continue; }
+    if(!r.ok){ showBanner("读不了「"+(r.name||uri)+"」："+(r.err||"")); continue; }
+    try{
+      const bin = Uint8Array.from(atob(r.base64 || ""), c => c.charCodeAt(0));
+      const blob = new Blob([bin], { type: r.type || "" });
+      files.push(new File([blob], r.name, { type: r.type || "" }));
+    }catch(e){ showBanner("解析「"+r.name+"」失败："+(e.message||e)); }
+  }
+  dirReset(); renderDirPanel(null);
+  if(files.length) await takePicked(files); // 复用 pick 通道：200KB / 20 万字阈值
+}
+
+window.__dirProbe = {
+  bridge: dirBridge, reset: dirReset, buildNode: dirNodeFromRaw,
+  filesOf: dirFilesOf, setDirChecked: dirSetDirChecked,
+  checkedFiles: dirCheckedFiles, skipped: dirSkippedSensitive,
+  get tree(){ return dirTree; }
+};
 
 function renderAtts(){
   const box = $("atts");
@@ -5354,9 +5597,79 @@ function showSheet(s, m){
       enterEdit(s, m, wrap, inner, wrap.querySelector(".bubble-me"));
     });
   }
+  row("从这条消息分叉", "以本条为起点新开会话", () => {
+    clearSheet();
+    showForkSheet(s, m);
+  });
   row("取消", "", clearSheet);
 
   mask.addEventListener("pointerdown", () => { if(Date.now() - _sheetAt > 260) clearSheet(); });
+  document.body.appendChild(mask); document.body.appendChild(box);
+  _sheetAt = Date.now();
+  requestAnimationFrame(() => { mask.classList.add("on"); box.classList.add("on"); });
+}
+
+/* G：分叉预览。先复用 summarizeForFork 压 200–400 字（不足下限内部重试一次），
+   摘要进可编辑预览框，用户改完确认才用改后文本建会话。摘要失败不卡住建会话：
+   预览留空 / 占位，可直接确认（空摘要不注入）。原会话节点只读，不改动。 */
+function showForkSheet(s, m){
+  clearSheet();
+  const mask = document.createElement("div"); mask.className = "smask"; mask.id = "sMask";
+  const box  = document.createElement("div"); box.className  = "sbox";  box.id  = "sBox";
+  const cap  = document.createElement("div"); cap.className  = "scap";
+  cap.textContent = "从这条消息分叉 · 承接摘要可修改";
+  box.appendChild(cap);
+
+  const status = document.createElement("div");
+  status.style.cssText = "padding:10px 12px 4px;font-size:12px;color:var(--ink-2)";
+  status.textContent = "正在承接上下文摘要…";
+  box.appendChild(status);
+
+  const ta = document.createElement("textarea");
+  ta.className = "field";
+  ta.style.cssText = "margin:6px 12px;width:calc(100% - 24px);min-height:120px;resize:vertical;line-height:1.6;font-family:var(--sans);font-size:15px;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:var(--r-s);padding:10px 12px;outline:0;box-sizing:border-box";
+  ta.placeholder = "摘要不可用时可留空直接确认，新会话将不注入承接摘要。";
+  ta.disabled = true;
+  box.appendChild(ta);
+
+  const act = document.createElement("div");
+  act.style.cssText = "display:flex;gap:10px;padding:10px 12px 14px";
+  const ok = document.createElement("button"); ok.type = "button"; ok.className = "pp-ok";
+  ok.textContent = "确认分叉";
+  const cancel = document.createElement("button"); cancel.type = "button";
+  cancel.textContent = "取消";
+  act.appendChild(ok); act.appendChild(cancel);
+  box.appendChild(act);
+
+  let summaryModel = "", failReason = "", settled = false;
+  /* 先压摘要；失败只记台账与占位，不抛给建会话流程。 */
+  summarizeForFork(s, m.id).then(rep => {
+    if(settled) return;
+    summaryModel = rep.model || "";
+    ta.disabled = false; ta.value = rep.text || "";
+    status.textContent = "摘要 " + rep.chars + " 字" + (rep.short ? "（不足下限，承接可能不全）" : "")
+      + "，可直接修改后确认。";
+  }).catch(e => {
+    if(settled) return;
+    failReason = String((e && e.message) || e);
+    ta.disabled = false; ta.value = "";
+    status.textContent = "摘要不可用（" + failReason + "）：可留空直接确认，将不注入摘要。";
+    console.warn("[t2] fork 摘要生成失败，不阻塞建会话：", failReason);
+  });
+
+  const close = () => { settled = true; clearSheet(); };
+  cancel.onclick = close;
+  mask.addEventListener("pointerdown", () => { if(Date.now() - _sheetAt > 260) close(); });
+  ok.onclick = () => {
+    const edited = ta.value;
+    const child = createForkFromNode(s, m.id, edited, { model:summaryModel, error:failReason });
+    close();
+    /* 可见反馈：切到新会话并刷新会话列表与消息区；父会话节点未被改动。 */
+    $("input").value = child.draft || ""; autoGrow(); syncSend();
+    renderMsgs(); renderSess();
+    showBanner("已从该消息新建分叉会话");
+  };
+
   document.body.appendChild(mask); document.body.appendChild(box);
   _sheetAt = Date.now();
   requestAnimationFrame(() => { mask.classList.add("on"); box.classList.add("on"); });
@@ -10651,6 +10964,12 @@ function bind(){
   $("send").onclick = send;
   $("add").onclick = () => $("file").click();
   $("addMulti").onclick = () => $("fileMulti").click();
+  /* H：整目录选择入口仅在原生桥存在时显示；Web 端无桥，保持隐藏（非点了报错）。 */
+  const addDir = $("addDir");
+  if(addDir){
+    if(dirBridge()){ addDir.hidden = false; addDir.onclick = openDirTree; }
+    else{ addDir.hidden = true; }
+  }
   // 先把 FileList 复制成真数组再清空 input：
   // takeFiles 是异步的（图片要压缩），直接清空会让第二张之后的文件读不到。
   $("file").onchange = (e) => {
